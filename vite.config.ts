@@ -99,7 +99,7 @@ export default defineConfig({
       },
     },
   ],
-  server: { port: 5188, strictPort: true },
-  preview: { port: 5188, strictPort: true },
+  server: { port: 5188, strictPort: true, allowedHosts: [".747868.xyz"] },
+  preview: { port: 5188, strictPort: true, allowedHosts: [".747868.xyz"] },
   build: { chunkSizeWarningLimit: 600 },
 });
