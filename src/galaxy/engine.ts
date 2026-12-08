@@ -62,8 +62,9 @@ function multiply(a: Float32Array, b: Float32Array) {
 
 const STAR_VS = `#version 300 es
 in vec3 aPos; in vec3 aColor; in float aSeed; in float aState;
-uniform mat4 uVP; uniform float uTime, uIntro, uScale, uHover, uMotion;
-out vec3 vColor; out float vAlpha; out float vGold;
+uniform mat4 uVP; uniform float uTime, uIntro, uScale, uHover, uMotion, uDpr;
+uniform int uSystemCount;
+out vec3 vColor; out float vAlpha; out float vGold; out float vCoreScale;
 void main(){
   float t = clamp((uIntro - aSeed * 0.4) / 0.6, 0.0, 1.0);
   float e = 1.0 - pow(1.0 - t, 3.0);
@@ -88,18 +89,31 @@ void main(){
   vGold = step(2.5, aState);
   // Today's stars carry a wide halo, so they read even in a small view.
   gl_PointSize *= mix(1.0, 2.6, vGold);
+  vCoreScale = 1.0;
+  if (gl_VertexID >= uSystemCount) {
+    // Reserve room for a ring without enlarging the FSRS star at its centre.
+    float coreSize = gl_PointSize;
+    gl_PointSize = max(coreSize * 1.75, 8.0 * uDpr);
+    vCoreScale = gl_PointSize / coreSize;
+  }
 }`;
 
 const STAR_FS = `#version 300 es
 precision mediump float;
-in vec3 vColor; in float vAlpha; in float vGold;
+in vec3 vColor; in float vAlpha; in float vGold; in float vCoreScale;
 out vec4 o;
 void main(){
   vec2 c = gl_PointCoord * 2.0 - 1.0;
   float d = dot(c, c);
   if (d > 1.0) discard;
+  float starD = d * vCoreScale * vCoreScale;
   float core = mix(9.0, 40.0, vGold);
-  float a = (exp(-d * core) + exp(-d * mix(2.5, 3.5, vGold)) * mix(0.28, 0.55, vGold)) * vAlpha;
+  float a = starD <= 1.0 ? exp(-starD * core) + exp(-starD * mix(2.5, 3.5, vGold)) * mix(0.28, 0.55, vGold) : 0.0;
+  if (vCoreScale > 1.0) {
+    float ring = 1.0 - smoothstep(0.03, 0.22, abs(sqrt(d) - 0.73));
+    a += 0.8 * ring;
+  }
+  a *= vAlpha;
   o = vec4(vColor * a, a);
 }`;
 
@@ -177,6 +191,8 @@ export class GalaxyEngine {
   private states: Float32Array;
   private vp = new Float32Array(16);
   private screen: Float32Array;
+  private firstVisible = 0;
+  private endVisible: number;
   private raf = 0;
   private t0 = performance.now();
   private last = performance.now();
@@ -196,6 +212,7 @@ export class GalaxyEngine {
   ) {
     this.states = new Float32Array(layout.n);
     this.screen = new Float32Array(layout.n * 3);
+    this.endVisible = layout.n;
     this.autoRotate = opts.autoRotate ?? 0.035;
     const gl = canvas.getContext("webgl2", { antialias: false, alpha: false, premultipliedAlpha: true, preserveDrawingBuffer: !!opts.preserve, powerPreference: "high-performance" });
     if (gl) {
@@ -234,6 +251,13 @@ export class GalaxyEngine {
     attr("aSeed", L.seeds, 1);
     this.stateBuf = attr("aState", this.states, 1, gl.DYNAMIC_DRAW);
     gl.bindVertexArray(null);
+  }
+
+  /** Source filters only change visibility; geometry and camera stay intact. */
+  setVisibleRange(first: number, end: number) {
+    this.firstVisible = first;
+    this.endVisible = end;
+    this.hover = -1;
   }
 
   setStates(states: Float32Array) {
@@ -338,7 +362,7 @@ export class GalaxyEngine {
     const m = this.vp;
     const p = this.layout.positions;
     const s = this.screen;
-    for (let i = 0; i < this.layout.n; i++) {
+    for (let i = this.firstVisible; i < this.endVisible; i++) {
       const x = p[i * 3];
       const y = p[i * 3 + 1];
       const z = p[i * 3 + 2];
@@ -374,7 +398,7 @@ export class GalaxyEngine {
     this.project();
     let best = -1;
     let bestScore = Infinity;
-    for (let i = 0; i < this.layout.n; i++) {
+    for (let i = this.firstVisible; i < this.endVisible; i++) {
       const d = this.screen[i * 3 + 2];
       if (d <= 0) continue;
       const dx = this.screen[i * 3] - px;
@@ -435,8 +459,10 @@ export class GalaxyEngine {
     gl.uniform1f(gl.getUniformLocation(this.star!, "uScale"), this.dpr * Math.min(this.w, this.h) / 520);
     gl.uniform1f(gl.getUniformLocation(this.star!, "uHover"), this.hover);
     gl.uniform1f(gl.getUniformLocation(this.star!, "uMotion"), this.opts.reducedMotion ? 0 : 1);
+    gl.uniform1f(gl.getUniformLocation(this.star!, "uDpr"), this.dpr);
+    gl.uniform1i(gl.getUniformLocation(this.star!, "uSystemCount"), this.layout.systemCount);
     gl.bindVertexArray(this.vao!);
-    gl.drawArrays(gl.POINTS, 0, this.layout.n);
+    gl.drawArrays(gl.POINTS, this.firstVisible, this.endVisible - this.firstVisible);
     gl.bindVertexArray(null);
   }
 
@@ -452,15 +478,25 @@ export class GalaxyEngine {
     g.fillRect(0, 0, this.w, this.h);
     this.project();
     g.globalCompositeOperation = "lighter";
+    g.lineWidth = 1;
     const c = this.layout.colors;
-    for (let i = 0; i < this.layout.n; i++) {
+    for (let i = this.firstVisible; i < this.endVisible; i++) {
       const d = this.screen[i * 3 + 2];
       if (d <= 0) continue;
       const st = this.states[i];
       const size = (st > 2.5 ? 7 : st > 1.5 ? 5 : st > 0.5 ? 3.5 : 1.3) * (i === this.hover ? 2 : 1) * Math.min(this.w, this.h) / 520 / d;
       const a = (st > 0.5 ? 0.9 : 0.3 * (0.7 + 0.3 * Math.sin(t + i))) * intro;
-      g.fillStyle = `rgba(${(c[i * 3] * 255) | 0},${(c[i * 3 + 1] * 255) | 0},${(c[i * 3 + 2] * 255) | 0},${a})`;
-      g.fillRect(this.screen[i * 3] - size / 2, this.screen[i * 3 + 1] - size / 2, Math.max(1, size), Math.max(1, size));
+      const x = this.screen[i * 3];
+      const y = this.screen[i * 3 + 1];
+      const color = `rgba(${(c[i * 3] * 255) | 0},${(c[i * 3 + 1] * 255) | 0},${(c[i * 3 + 2] * 255) | 0},${a})`;
+      g.fillStyle = color;
+      g.fillRect(x - size / 2, y - size / 2, Math.max(1, size), Math.max(1, size));
+      if (i >= this.layout.systemCount) {
+        g.strokeStyle = color;
+        g.beginPath();
+        g.arc(x, y, Math.max(3, size * 0.78), 0, Math.PI * 2);
+        g.stroke();
+      }
     }
     g.globalCompositeOperation = "source-over";
   }

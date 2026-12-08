@@ -1,3 +1,5 @@
+import { classifyCefr, classifyTopic } from "../ai/prompt";
+
 /** Learner-collected words ("生词本"), stored in Progress and backed up with it. */
 
 export interface CustomWord {
@@ -67,8 +69,8 @@ export function sanitizeCustom(list: unknown): CustomWord[] {
       syn: strArr(item.syn, 3),
       ant: strArr(item.ant, 2),
       tip: str(item.tip, 80),
-      cefr: str(item.cefr, 2) || "B1",
-      topic: str(item.topic, 20) || "thinking",
+      cefr: classifyCefr(item.cefr),
+      topic: classifyTopic(item.topic),
       scene: str(item.scene, 300),
       notes: str(item.notes, 300),
       added: typeof item.added === "number" && item.added > 0 ? item.added : Date.now(),

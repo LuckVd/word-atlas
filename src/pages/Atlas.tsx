@@ -2,6 +2,7 @@ import { Grid3x3, List, Search, Sparkles, X } from "lucide-react";
 import { Galaxy } from "../galaxy/Galaxy";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useAtlas } from "../atlas/context";
+import type { BrowseAtlas } from "../atlas/merge";
 import type { WordRef } from "../atlas/types";
 import { morphFrom } from "../lib/motion";
 import { go, openWord, type Route } from "../lib/router";
@@ -20,6 +21,17 @@ const STATUS: [Status, string][] = [
   ["saved", "收藏"],
 ];
 
+type Source = "all" | "system" | "custom";
+const SOURCES: [Source, string][] = [
+  ["all", "全部"],
+  ["system", "系统词"],
+  ["custom", "自建词"],
+];
+
+function sourceLabel(atlas: BrowseAtlas, word: WordRef) {
+  return atlas.customIds.has(word.id) ? "自建词" : "系统词";
+}
+
 type View = "grid" | "list" | "galaxy";
 function readView(): View {
   try {
@@ -35,10 +47,11 @@ export function AtlasPage({
 }: {
   route: Extract<Route, { page: "atlas" }>;
 }) {
-  const atlas = useAtlas();
+  const atlas = useAtlas() as BrowseAtlas;
   const cards = useStore((s) => s.progress.cards);
   const bookmarks = useStore((s) => s.progress.bookmarks);
   const [q, setQ] = useState(route.q ?? "");
+  const [source, setSource] = useState<Source>("all");
   const [status, setStatus] = useState<Status>("all");
   const [view, setViewState] = useState<View>(() =>
     route.view === "galaxy" || route.view === "list" || route.view === "grid"
@@ -62,8 +75,10 @@ export function AtlasPage({
       true,
     );
   };
-  const topic = route.topic;
-  const level = route.level;
+  const ti = atlas.topics.findIndex(([key]) => key === route.topic);
+  const li = route.level ? atlas.cefr.indexOf(route.level) : -1;
+  const topic = atlas.topics[ti]?.[0];
+  const level = atlas.cefr[li];
 
   useEffect(() => {
     try {
@@ -73,12 +88,17 @@ export function AtlasPage({
     }
   }, [view]);
 
+  const matches = useMemo(() => {
+    const base = q.trim() ? searchAtlas(atlas, q, atlas.words.length) : atlas.words;
+    return source === "all"
+      ? base
+      : base.filter((w) => atlas.customIds.has(w.id) === (source === "custom"));
+  }, [atlas, q, source]);
+
   const list = useMemo(() => {
+    if (view === "galaxy") return [];
     const saved = new Set(bookmarks);
-    const ti = topic ? atlas.topics.findIndex((t) => t[0] === topic) : -1;
-    const li = level ? atlas.cefr.indexOf(level) : -1;
-    const base = q.trim() ? searchAtlas(atlas, q, 5000) : atlas.words;
-    return base.filter((w) => {
+    return matches.filter((w) => {
       if (ti >= 0 && w.topic !== ti) return false;
       if (li >= 0 && w.cefr !== li) return false;
       const c = cards[w.id];
@@ -88,7 +108,11 @@ export function AtlasPage({
       if (status === "saved") return saved.has(w.id);
       return true;
     });
-  }, [atlas, q, topic, level, status, cards, bookmarks]);
+  }, [view, matches, ti, li, status, cards, bookmarks]);
+  const searching = !!q.trim();
+  const focus = view === "galaxy" && searching
+    ? matches.find((w) => !atlas.unclassifiedIds.has(w.id))?.id
+    : undefined;
 
   const setFilter = (patch: Partial<Extract<Route, { page: "atlas" }>>) =>
     go({ page: "atlas", topic, level, view: route.view, ...patch }, null, true);
@@ -97,15 +121,13 @@ export function AtlasPage({
     <div className={`page atlas ${view === "galaxy" ? "is-galaxy" : ""}`}>
       <header className="atlas-head">
         <div>
-          <p className="eyebrow">图鉴 · {atlas.count.toLocaleString()} 词</p>
+          <p className="eyebrow">图鉴 · {atlas.words.length.toLocaleString()} 词</p>
           <h1 className="display">
-            每个词，
+            给每个词，
             <br className="br-sm" />
-            都有一幅画。
+            一张词卡。
           </h1>
-          <p className="lede">
-            {atlas.examples.toLocaleString()} 条原创例句 · 英美发音 · 按难度和 {atlas.topics.length} 个雅思话题整理
-          </p>
+          <p className="lede">浏览系统词和自建词，可按难度和主题筛选。</p>
         </div>
         <label className="search">
           <Search size={19} />
@@ -172,6 +194,13 @@ export function AtlasPage({
           </>
         )}
         <div className="filters-row">
+          <div className="segmented" role="group" aria-label="词条来源">
+            {SOURCES.map(([key, label]) => (
+              <button key={key} className={source === key ? "is-on" : ""} onClick={() => setSource(key)} aria-pressed={source === key}>
+                {label}
+              </button>
+            ))}
+          </div>
           {view !== "galaxy" && (
             <div className="segmented" role="group" aria-label="学习状态">
               {STATUS.map(([k, label]) => (
@@ -187,9 +216,10 @@ export function AtlasPage({
             </div>
           )}
           <span className="result-count">
-            {view === "galaxy"
-              ? "搜索一个词，星图会带你飞过去"
-              : `${list.length.toLocaleString()} 个结果`}
+            {view !== "galaxy" ? `${list.length.toLocaleString()} 个结果`
+              : !searching || focus ? "搜索一个词，星图会带你飞过去"
+              : matches.length ? "匹配的词未归类，可切换到列表查看"
+              : "星图中没有匹配的词"}
           </span>
           <div
             className="segmented segmented-icons"
@@ -225,7 +255,7 @@ export function AtlasPage({
       </div>
 
       {view === "galaxy" ? (
-        <Galaxy mode="full" focus={q.trim() ? list[0]?.id : null} />
+        <Galaxy mode="full" source={source} focus={focus} />
       ) : list.length === 0 ? (
         <div className="empty">
           <img src={`${import.meta.env.BASE_URL}brand/empty.webp`} alt="" />
@@ -296,7 +326,7 @@ function VirtualGrid({
   items: WordRef[];
   cards: Record<string, { s: number; st: number }>;
 }) {
-  const atlas = useAtlas();
+  const atlas = useAtlas() as BrowseAtlas;
   const box = useRef<HTMLDivElement>(null);
   const width = useWidth(box);
   const gap = width < 560 ? 10 : 16;
@@ -315,6 +345,8 @@ function VirtualGrid({
         const w = items[r * cols + c];
         if (!w) break;
         const card = cards[w.id];
+        const custom = atlas.customIds.has(w.id);
+        const level = atlas.cefr[w.cefr];
         const st = card
           ? card.st === 2 && card.s >= 21
             ? "is-mastered"
@@ -336,17 +368,13 @@ function VirtualGrid({
               word={w.word}
               topic={w.topic}
             />
-            <span className="tile-no">
-              № {String(w.order + 1).padStart(4, "0")}
-            </span>
+            {!custom && <span className="tile-no">№ {String(w.order + 1).padStart(4, "0")}</span>}
             <span className="tile-text">
               <span className="tile-word" lang="en">
                 {w.word}
               </span>
-              <span className={`tile-lv lv-${atlas.cefr[w.cefr]}`}>
-                {atlas.cefr[w.cefr]}
-              </span>
-              <span className="tile-zh">{w.zh}</span>
+              {level && <span className={`tile-lv lv-${level}`}>{level}</span>}
+              <span className="tile-zh"><small>{sourceLabel(atlas, w)}</small> · {w.zh}</span>
             </span>
           </button>,
         );
@@ -365,7 +393,7 @@ function VirtualList({
   items: WordRef[];
   cards: Record<string, { s: number; st: number }>;
 }) {
-  const atlas = useAtlas();
+  const atlas = useAtlas() as BrowseAtlas;
   const accent = useStore((s) => s.settings.accent);
   const box = useRef<HTMLDivElement>(null);
   const rowH = 68;
@@ -382,7 +410,7 @@ function VirtualList({
             onClick={() => openWord(w.id)}
             role="button"
             tabIndex={0}
-            onKeyDown={(e) => e.key === "Enter" && openWord(w.id)}
+            onKeyDown={(e) => e.target === e.currentTarget && e.key === "Enter" && openWord(w.id)}
           >
             <Illustration
               src={atlas.img(w, "thumb")}
@@ -394,7 +422,7 @@ function VirtualList({
               {w.word}
             </span>
             <span className="row-ipa ipa">{w.ipa}</span>
-            <span className="row-zh">{w.zh}</span>
+            <span className="row-zh"><small>{sourceLabel(atlas, w)}</small> · {w.zh}</span>
             <span
               className={`row-dot ${card ? (card.st === 2 && card.s >= 21 ? "is-mastered" : "is-learning") : ""}`}
             />
@@ -403,6 +431,7 @@ function VirtualList({
               text={w.word}
               accent={accent}
               size="sm"
+              recordingOnly={atlas.customIds.has(w.id)}
             />
           </div>
         );

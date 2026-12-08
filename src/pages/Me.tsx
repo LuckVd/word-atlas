@@ -5,12 +5,13 @@ import { ARK_PLAN_MODEL_DEFAULT, defaultAi, IMAGE_MODELS, MINIMAX_UK_VOICE_DEFAU
 import { addModelProfile, getModelProfiles, selectModelProfile, useWordbook, type ModelProfiles, type ModelProvider, type ModelPurpose } from "../wordbook";
 import { Sheet } from "../ui/Sheet";
 import { useAtlas } from "../atlas/context";
+import type { BrowseAtlas } from "../atlas/merge";
 import { isMastered } from "../store/srs";
 import { dayKey, exportBackup, importBackup, resetProgress, store, useStore, type Settings } from "../store/store";
 import { toast } from "../ui/Toast";
 import { streakOf } from "./Today";
 
-export function Me({ privateAvailable }: { privateAvailable: boolean }) {
+export function Me({ privateAvailable, browseAtlas }: { privateAvailable: boolean; browseAtlas: BrowseAtlas }) {
   const atlas = useAtlas();
   const book = useWordbook();
   const progress = useStore((s) => s.progress);
@@ -19,9 +20,10 @@ export function Me({ privateAvailable }: { privateAvailable: boolean }) {
   const file = useRef<HTMLInputElement>(null);
 
   const stats = useMemo(() => {
-    const systemCards = Object.entries(progress.cards).filter(([id]) => atlas.byId.has(id)).map(([, card]) => card);
-    const customIds = new Set([...book.records.filter((record) => !!record.entry).map((record) => record.id), ...progress.custom.map((entry) => entry.id)]);
-    const cards = Object.entries(progress.cards).filter(([id]) => atlas.byId.has(id) || customIds.has(id)).map(([, card]) => card);
+    const catalogCards = Object.entries(progress.cards).filter(([id]) => browseAtlas.byId.has(id));
+    const litIds = catalogCards.map(([id]) => id).filter((id) => !browseAtlas.unclassifiedIds.has(id));
+    const legacyIds = new Set(progress.custom.map(({ id }) => id));
+    const cards = Object.entries(progress.cards).filter(([id]) => browseAtlas.byId.has(id) || legacyIds.has(id)).map(([, card]) => card);
     const days = Object.values(progress.days);
     const r = days.reduce((n, d) => n + d.r, 0);
     const c = days.reduce((n, d) => n + d.c, 0);
@@ -34,8 +36,15 @@ export function Me({ privateAvailable }: { privateAvailable: boolean }) {
       start.setHours(0, 0, 0, 0);
       return cards.filter((x) => (i === 0 ? x.due <= end.getTime() : x.due >= start.getTime() && x.due <= end.getTime())).length;
     });
-    return { learned: systemCards.length, mastered: systemCards.filter(isMastered).length, accuracy: r ? Math.round((c / r) * 100) : 0, minutes: Math.round(t / 60), forecast };
-  }, [atlas, book.records, progress]);
+    return {
+      learned: litIds.length,
+      customLit: litIds.filter((id) => browseAtlas.customIds.has(id)).length,
+      mastered: catalogCards.filter(([, card]) => isMastered(card)).length,
+      accuracy: r ? Math.round((c / r) * 100) : 0,
+      minutes: Math.round(t / 60),
+      forecast,
+    };
+  }, [browseAtlas, progress]);
 
   const set = (patch: Partial<Settings>) => store.settings(patch);
   const download = () => {
@@ -79,7 +88,7 @@ export function Me({ privateAvailable }: { privateAvailable: boolean }) {
         </div>
         <div>
           <dt>已点亮</dt>
-          <dd>{stats.learned.toLocaleString()}</dd>
+          <dd>{stats.learned.toLocaleString()}{stats.customLit > 0 && <small>含自建词 {stats.customLit.toLocaleString()}</small>}</dd>
         </div>
         <div>
           <dt>长期记住</dt>

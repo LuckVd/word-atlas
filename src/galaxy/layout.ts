@@ -1,4 +1,4 @@
-import type { Atlas } from "../atlas/types";
+import type { Atlas, WordRef } from "../atlas/types";
 import { hashSeed } from "../lib/text";
 
 /** Nineteen star colours, one per IELTS topic, tuned to glow on deep navy. */
@@ -21,8 +21,21 @@ function rand(seed: number) {
   };
 }
 
+interface GalaxyGeometry {
+  systemWords: readonly WordRef[];
+  customWords: readonly WordRef[];
+}
+
+export function galaxyGeometry(atlas: Atlas) {
+  return (atlas as Atlas & { geometry?: GalaxyGeometry }).geometry;
+}
+
+export type GalaxySource = "all" | "system" | "custom";
+
 export interface GalaxyLayout {
   n: number;
+  /** The custom stars follow the unchanged system layout in the buffers. */
+  systemCount: number;
   positions: Float32Array;
   colors: Float32Array;
   seeds: Float32Array;
@@ -37,16 +50,20 @@ export interface GalaxyLayout {
  * the hardest at the rim, so learning visibly travels outward.
  */
 export function layoutGalaxy(atlas: Atlas): GalaxyLayout {
-  const words = atlas.words;
+  const geometry = galaxyGeometry(atlas);
+  const systemWords = geometry?.systemWords ?? atlas.words;
+  const customWords = geometry?.customWords ?? [];
+  const words = customWords.length ? [...systemWords, ...customWords] : systemWords;
   const n = words.length;
   const positions = new Float32Array(n * 3);
   const colors = new Float32Array(n * 3);
   const seeds = new Float32Array(n);
   const arms = atlas.topics.length;
-  // Big topics get a wider arm so every arm has a similar star density.
+  // Only system words define arm density. Personal stars use those same arms
+  // without shifting the original stars, even as the collection grows.
   const counts = new Array(arms).fill(0);
-  words.forEach((w) => counts[w.topic]++);
-  const avg = n / arms;
+  systemWords.forEach((w) => counts[w.topic]++);
+  const avg = systemWords.length / arms || 1;
   words.forEach((w, i) => {
     const r = rand(hashSeed(w.id));
     const gauss = () => (r() + r() + r() - 1.5) / 1.5;
@@ -66,6 +83,7 @@ export function layoutGalaxy(atlas: Atlas): GalaxyLayout {
   const mid = 0.62;
   return {
     n,
+    systemCount: systemWords.length,
     positions,
     colors,
     seeds,

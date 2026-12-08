@@ -56,6 +56,8 @@ export function EntryView({ entry, mode = "detail", eager = true }: { entry: Ent
   const accent = useStore((s) => s.settings.accent);
   const topicIdx = atlas.topics.findIndex((t) => t[0] === entry.topic);
   const topic = atlas.topics[topicIdx];
+  const hasLevel = atlas.cefr.includes(entry.cefr);
+  const custom = entry.id.startsWith("cw-");
   const exUrls = [atlas.audio(entry, "ex"), atlas.audio(entry, "ex2")];
   const famLinks = entry.fam.map((f) => {
     const w = f.replace(/\s*\(.*\)\s*$/, "").trim().toLowerCase();
@@ -72,8 +74,10 @@ export function EntryView({ entry, mode = "detail", eager = true }: { entry: Ent
       <div className="entry-body">
         <header className="entry-head">
           <div className="entry-tags">
-            <span className={`chip chip-level lv-${entry.cefr}`}>{entry.cefr}</span>
+            {hasLevel && <span className={`chip chip-level lv-${entry.cefr}`}>{entry.cefr}</span>}
             {topic && <span className="chip">{topic[1]}</span>}
+            {custom && (!hasLevel || !topic) && <span className="chip">待分类</span>}
+            {custom && mode === "detail" && <span className="chip">自建词</span>}
             {status && <span className={`chip chip-status ${status === "已掌握" ? "is-done" : ""}`}>{status}</span>}
           </div>
           {mode === "detail" && (
@@ -87,7 +91,7 @@ export function EntryView({ entry, mode = "detail", eager = true }: { entry: Ent
             </div>
           )}
         </header>
-        {ref && (
+        {ref && !custom && (
           <p className="specimen">
             № {String(ref.order + 1).padStart(4, "0")}
             <i />
