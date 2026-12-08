@@ -84,9 +84,18 @@ function localMedia(
     res.end();
   }
 }
+const base = process.env.ATLAS_BASE || "/";
+const apiMount = base.startsWith("/") ? base.replace(/\/$/, "") : "";
+const wordbookProxy = {
+  [`${apiMount}/api/wordbook`]: {
+    target: `http://127.0.0.1:${process.env.WORDBOOK_PORT || "5189"}`,
+    rewrite: (url: string) => url.slice(apiMount.length),
+  },
+};
+
 export default defineConfig({
   // Deploy under a sub-path with ATLAS_BASE=/words/ npm run build
-  base: process.env.ATLAS_BASE || "/",
+  base,
   plugins: [
     react(),
     {
@@ -99,7 +108,14 @@ export default defineConfig({
       },
     },
   ],
-  server: { port: 5188, strictPort: true, allowedHosts: [".747868.xyz"] },
-  preview: { port: 5188, strictPort: true, allowedHosts: [".747868.xyz"] },
+  server: {
+    port: 5188,
+    strictPort: true,
+    allowedHosts: [".747868.xyz"],
+    proxy: wordbookProxy,
+    watch: { ignored: ["**/.local/**"] },
+    fs: { deny: [".env", ".env.*", "*.{crt,pem}", "**/.git/**", "**/.local/**"] },
+  },
+  preview: { port: 5188, strictPort: true, allowedHosts: [".747868.xyz"], proxy: wordbookProxy },
   build: { chunkSizeWarningLimit: 600 },
 });

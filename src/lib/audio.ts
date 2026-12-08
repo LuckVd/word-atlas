@@ -11,16 +11,17 @@ export function stopAudio() {
 }
 
 /** Play a recording, falling back to the device voice. Resolves when playback ends. */
-export async function play(url: string | null | undefined, text: string, accent: "uk" | "us" = "uk", rate = 1) {
+export async function play(url: string | null | undefined, text: string, accent: "uk" | "us" = "uk", rate = 1, recordingOnly = false) {
+  if (recordingOnly && !url) return "unavailable" as const;
   duck(true);
   try {
-    return await speak(url, text, accent, rate);
+    return await speak(url, text, accent, rate, recordingOnly);
   } finally {
     duck(false);
   }
 }
 
-async function speak(url: string | null | undefined, text: string, accent: "uk" | "us", rate: number) {
+async function speak(url: string | null | undefined, text: string, accent: "uk" | "us", rate: number, recordingOnly: boolean) {
   stopAudio();
   const mine = ++token;
   if (url) {
@@ -29,9 +30,10 @@ async function speak(url: string | null | undefined, text: string, accent: "uk" 
     current = a;
     try {
       await a.play();
-      await new Promise<void>((r) => {
-        a.onended = () => r();
-        a.onpause = () => r();
+      await new Promise<void>((resolve, reject) => {
+        a.onended = () => resolve();
+        a.onpause = () => resolve();
+        a.onerror = () => reject(new Error("Recording playback failed"));
       });
       return "recorded" as const;
     } catch {
@@ -39,6 +41,7 @@ async function speak(url: string | null | undefined, text: string, accent: "uk" 
       current = null;
     }
   }
+  if (recordingOnly) return "unavailable" as const;
   if (!("speechSynthesis" in window)) return "unsupported" as const;
   const u = new SpeechSynthesisUtterance(text);
   u.lang = accent === "uk" ? "en-GB" : "en-US";

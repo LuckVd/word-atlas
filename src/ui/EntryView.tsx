@@ -24,28 +24,26 @@ export function Highlight({ text, word }: { text: string; word: string }) {
 export function Pronounce({ entry, refw }: { entry: Entry; refw: WordRef | Entry }) {
   const atlas = useAtlas();
   const accent = useStore((s) => s.settings.accent);
-  const both = entry.uk && entry.us && entry.uk !== entry.us;
+  const recordingOnly = entry.id.startsWith("cw-");
+  const both = recordingOnly || (entry.uk && entry.us && entry.uk !== entry.us);
   const items: ["uk" | "us", string, string][] = both
     ? [["uk", "英", entry.uk], ["us", "美", entry.us]]
     : [[accent, accent === "uk" ? "英" : "美", entry.uk || entry.us]];
-  if (!both && items[0][2] === "") return null;
+  const voices = (accent === "us" ? [...items].reverse() : items)
+    .map(([acc, label, ipa]) => ({ acc, label, ipa, url: atlas.audio(refw, acc) }))
+    .filter(({ ipa, url }) => ipa || (recordingOnly && url));
+  if (!voices.length) return null;
   return (
     <div className="pron">
-      {(accent === "us" ? [...items].reverse() : items).map(([acc, label, ipa]) => (
-        <Speak
-          key={acc}
-          url={atlas.audio(refw, acc)}
-          text={entry.w}
-          accent={acc}
-          size="sm"
-          label={
-            <>
-              <em>{label}</em>
-              <span className="ipa">{ipa}</span>
-            </>
-          }
-        />
-      ))}
+      {voices.map(({ acc, label, ipa, url }) => {
+        const pronunciation = <><em>{label}</em>{ipa && <span className="ipa">{ipa}</span>}</>;
+        return recordingOnly && !url ? (
+          <span className="speak-label" key={acc}>{pronunciation}</span>
+        ) : (
+          <Speak key={acc} url={url} text={entry.w} accent={acc} size="sm" label={pronunciation}
+            recordingOnly={recordingOnly} ariaLabel={recordingOnly ? `朗读${label}音 ${entry.w}` : undefined} />
+        );
+      })}
     </div>
   );
 }
@@ -121,10 +119,10 @@ export function EntryView({ entry, mode = "detail", eager = true }: { entry: Ent
             <ul className="examples">
               {entry.ex.map((x, i) => (
                 <li key={i}>
-                  {entry.ex.length > 1 && <span className={`ex-tag ${i ? "is-ielts" : ""}`}>{i ? "雅思语境" : "日常"}</span>}
+                  {entry.ex.length > 1 && <span className={`ex-tag ${i ? "is-ielts" : ""}`}>{entry.id.startsWith("cw-") ? (i ? "雅思写作" : "雅思口语") : (i ? "雅思语境" : "日常")}</span>}
                   <p className="ex-en" lang="en">
                     <Highlight text={x.en} word={entry.w} />
-                    <Speak url={exUrls[i] ?? null} text={x.en} accent={i === 1 && exUrls[1] ? "us" : accent} size="sm" className="ex-speak" />
+                    <Speak url={exUrls[i] ?? null} text={x.en} accent={i === 1 && exUrls[1] ? "us" : accent} size="sm" className="ex-speak" recordingOnly={entry.id.startsWith("cw-")} />
                   </p>
                   <p className="ex-zh">{x.zh}</p>
                 </li>

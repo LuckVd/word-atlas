@@ -1,6 +1,8 @@
-import { BookOpen, ChevronLeft, ChevronRight, Compass, Github, Keyboard, Moon, Search, Sun, User } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { BookOpen, ChevronLeft, ChevronRight, Compass, Feather, Github, Keyboard, Moon, Search, Sun, User } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { AtlasContext, useAtlas, useEntry } from "./atlas/context";
+import { mergeLearningAtlas } from "./atlas/merge";
+import { useWordbook, WordbookProvider } from "./wordbook";
 import { loadOpenAtlas, loadPrivateAtlas } from "./atlas/data";
 import type { Atlas } from "./atlas/types";
 import { REPO_URL } from "./config";
@@ -12,6 +14,7 @@ import { Me } from "./pages/Me";
 import { Onboarding } from "./pages/Onboarding";
 import { Practice } from "./pages/Practice";
 import { Today } from "./pages/Today";
+import { Words } from "./pages/Words";
 import { cue } from "./lib/sound";
 import { store, useStore } from "./store/store";
 import { EntryView } from "./ui/EntryView";
@@ -25,6 +28,7 @@ import { Toasts } from "./ui/Toast";
 const NAV: { page: Route["page"]; label: string; icon: typeof Compass }[] = [
   { page: "today", label: "今日", icon: Compass },
   { page: "atlas", label: "图鉴", icon: BookOpen },
+  { page: "words", label: "生词", icon: Feather },
   { page: "practice", label: "练习", icon: Keyboard },
   { page: "me", label: "我的", icon: User },
 ];
@@ -86,13 +90,19 @@ export default function App() {
     );
   return (
     <AtlasContext.Provider value={atlas}>
-      <Shell privateAvailable={!!priv} />
+      <WordbookProvider><Shell privateAvailable={!!priv} /></WordbookProvider>
     </AtlasContext.Provider>
   );
 }
 
 function Shell({ privateAvailable }: { privateAvailable: boolean }) {
   const { route, word } = useLocation();
+  const atlas = useAtlas();
+  const book = useWordbook();
+  const learningAtlas = useMemo(() => mergeLearningAtlas(atlas, book.records, book.mediaUrl), [atlas, book.records, book.mediaUrl]);
+  const learningSlot = route.page === "learn" ? route.slot ?? "today" : "today";
+  const needsCollection = useStore((s) => !!(learningSlot === "wordbook" ? s.progress.wordbookSession : s.progress.session)?.steps.some((step) => step.id.startsWith("cw-")));
+  const waitingForCollection = !book.connected && (learningSlot === "wordbook" || needsCollection);
   const onboarded = useStore((s) => s.settings.onboarded);
   const theme = useStore((s) => s.settings.theme);
   const [palette, setPalette] = useState(false);
@@ -153,9 +163,17 @@ function Shell({ privateAvailable }: { privateAvailable: boolean }) {
       )}
 
       <main className="main" id="main">
-        {route.page === "today" && <Today />}
+        {route.page === "today" && <Today learningAtlas={learningAtlas} />}
         {route.page === "atlas" && <AtlasPage route={route} />}
-        {route.page === "learn" && <Learn />}
+        {route.page === "words" && <Words />}
+        {route.page === "learn" && (waitingForCollection ? (
+          <section className="page">
+            <h2 role="status">{book.error ? "暂时无法加载这轮生词学习" : "正在加载生词本…"}</h2>
+            {book.error && <p className="warn-text">{book.error}</p>}
+            {book.error && <button className="btn btn-ghost" type="button" onClick={book.refresh}>重试</button>}
+            <a className="btn btn-ghost" href={learningSlot === "wordbook" ? "#/words" : "#/"}>返回</a>
+          </section>
+        ) : <Learn key={learningSlot} slot={learningSlot} learningAtlas={learningAtlas} collection={book.records} />)}
         {route.page === "practice" && <Practice />}
         {route.page === "me" && <Me privateAvailable={privateAvailable} />}
         {route.page === "about" && <About />}
