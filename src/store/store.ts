@@ -1,7 +1,11 @@
 import { useSyncExternalStore } from "react";
 import type { Accent } from "../atlas/types";
+import type { LearningCollectionItem } from "../atlas/merge";
+import { defaultAi, sanitizeAi, stripAiSecrets, type AiConfig } from "../ai/config";
+import { sanitizeCustom, type CustomWord } from "./custom";
 import type { CardState, Grade } from "./srs";
 
+export type SessionSlot = "today" | "wordbook";
 export type QuizKind = "meaning" | "picture" | "listen" | "spell";
 export type Step = { id: string; kind: "intro" } | { id: string; kind: QuizKind; retry?: boolean; options?: string[] };
 
@@ -14,10 +18,25 @@ export interface ActiveSession {
   graded: Record<string, Grade>;
   newIds: string[];
   reviewIds: string[];
+  /** Existing repetition counts when this queue was built, for cross-slot deduplication. */
+  initialReps?: Record<string, number>;
+  /** Free practice is scored in the round, not by FSRS or global stats. */
+  practiceIds?: string[];
+  /** System new words that count toward the ordinary daily limit. */
+  quotaIds?: string[];
+  /** Extra wordbook new words reserved for the day this Today round was opened. */
+  extras?: DailyExtras;
   /** Answer shown but not yet continued; survives reload without double counting. */
   pending?: { correct: boolean; value: string };
   finished?: number;
 }
+
+export interface DailyExtras {
+  day: string;
+  ids: string[];
+}
+
+export const DAILY_EXTRA_LIMIT = 2;
 
 export interface DayStat {
   n: number; // new words met
@@ -42,8 +61,12 @@ export interface Progress {
   days: Record<string, DayStat>;
   typing: TypingRound[];
   session: ActiveSession | null;
+  wordbookSession: ActiveSession | null;
+  dailyExtras: DailyExtras | null;
   /** Rolling list of recent mistakes, newest first. */
   mistakes: string[];
+  /** Learner-collected words, newest first. */
+  custom: CustomWord[];
 }
 
 export interface Settings {
@@ -60,6 +83,7 @@ export interface Settings {
   ambience: "off" | "stars" | "rain" | "sea" | "forest" | "fire" | "voyage" | "cafe";
   ambienceVolume: number;
   splash: boolean;
+  ai: AiConfig;
 }
 
 export const defaultSettings: Settings = {
@@ -76,6 +100,7 @@ export const defaultSettings: Settings = {
   ambience: "stars",
   ambienceVolume: 0.45,
   splash: true,
+  ai: defaultAi(),
 };
 
 export const emptyProgress = (datasetId: string): Progress => ({
@@ -86,7 +111,10 @@ export const emptyProgress = (datasetId: string): Progress => ({
   days: {},
   typing: [],
   session: null,
+  wordbookSession: null,
+  dailyExtras: null,
   mistakes: [],
+  custom: [],
 });
 
 export const dayKey = (d = new Date()) =>
@@ -134,12 +162,49 @@ function validCard(v: unknown): v is CardState {
   );
 }
 
+const quizKinds: readonly string[] = ["meaning", "picture", "listen", "spell"];
+const isDayKey = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v);
+const ids = (v: unknown) => Array.isArray(v) ? v.filter((id): id is string => typeof id === "string").slice(0, 20000) : [];
+
+function sanitizeExtras(v: unknown): DailyExtras | null {
+  if (!isObj(v) || !isDayKey(v.day)) return null;
+  return { day: v.day, ids: [...new Set(ids(v.ids))].slice(0, DAILY_EXTRA_LIMIT) };
+}
+
+function sanitizeSession(v: unknown): ActiveSession | null {
+  if (!isObj(v) || typeof v.id !== "string" || !num(v.started, 0) || !Array.isArray(v.steps) || !num(v.index, 0, v.steps.length) || !Number.isInteger(v.index) || !isObj(v.graded)) return null;
+  const steps: Step[] = [];
+  for (const step of v.steps) {
+    if (!isObj(step) || typeof step.id !== "string") return null;
+    if (step.kind === "intro") steps.push({ id: step.id, kind: "intro" });
+    else if (typeof step.kind === "string" && quizKinds.includes(step.kind))
+      steps.push({ id: step.id, kind: step.kind as QuizKind, retry: step.retry === true || undefined, options: Array.isArray(step.options) ? ids(step.options).slice(0, 4) : undefined });
+    else return null;
+  }
+  return {
+    id: v.id,
+    started: v.started as number,
+    steps,
+    index: v.index as number,
+    graded: Object.fromEntries(Object.entries(v.graded).filter((g): g is [string, Grade] => [1, 2, 3, 4].includes(g[1] as number))),
+    newIds: ids(v.newIds),
+    reviewIds: ids(v.reviewIds),
+    initialReps: isObj(v.initialReps) ? Object.fromEntries(Object.entries(v.initialReps).filter((x): x is [string, number] => num(x[1], 0))) : undefined,
+    practiceIds: ids(v.practiceIds),
+    quotaIds: Array.isArray(v.quotaIds) ? ids(v.quotaIds) : undefined,
+    extras: sanitizeExtras(v.extras) ?? undefined,
+    pending: isObj(v.pending) && typeof v.pending.correct === "boolean" && typeof v.pending.value === "string" ? { correct: v.pending.correct, value: v.pending.value } : undefined,
+    finished: num(v.finished, 0) ? (v.finished as number) : undefined,
+  };
+}
+
 export function sanitizeProgress(v: unknown, datasetId: string): Progress {
   const out = emptyProgress(datasetId);
   if (!isObj(v) || v.version !== 2) return out;
   if (isObj(v.cards)) for (const [k, c] of Object.entries(v.cards)) if (validCard(c)) out.cards[k] = c;
   if (Array.isArray(v.bookmarks)) out.bookmarks = v.bookmarks.filter((x): x is string => typeof x === "string").slice(0, 20000);
   if (Array.isArray(v.mistakes)) out.mistakes = v.mistakes.filter((x): x is string => typeof x === "string").slice(0, 300);
+  out.custom = sanitizeCustom(v.custom);
   if (isObj(v.days))
     for (const [k, d] of Object.entries(v.days))
       if (/^\d{4}-\d{2}-\d{2}$/.test(k) && isObj(d) && num(d.n, 0) && num(d.r, 0) && num(d.c, 0) && num(d.t, 0))
@@ -151,9 +216,9 @@ export function sanitizeProgress(v: unknown, datasetId: string): Progress {
           isObj(t) && num(t.at, 0) && ["word", "sentence", "dictation"].includes(t.mode as string) && num(t.items, 0) && num(t.wpm, 0, 400) && num(t.accuracy, 0, 100),
       )
       .slice(-500);
-  const s = v.session;
-  if (isObj(s) && typeof s.id === "string" && Array.isArray(s.steps) && num(s.index, 0) && isObj(s.graded))
-    out.session = s as unknown as ActiveSession;
+  out.session = sanitizeSession(v.session);
+  out.wordbookSession = sanitizeSession(v.wordbookSession);
+  out.dailyExtras = sanitizeExtras(v.dailyExtras);
   return out;
 }
 
@@ -173,6 +238,7 @@ export function sanitizeSettings(v: unknown): Settings {
   if (["off", "stars", "rain", "sea", "forest", "fire", "voyage", "cafe"].includes(v.ambience as string)) s.ambience = v.ambience as Settings["ambience"];
   if (num(v.ambienceVolume, 0, 1)) s.ambienceVolume = v.ambienceVolume as number;
   if (typeof v.splash === "boolean") s.splash = v.splash;
+  s.ai = sanitizeAi(v.ai);
   return s;
 }
 
@@ -249,7 +315,9 @@ export const store = {
     emit();
   },
   progress(fn: (p: Progress) => Progress) {
-    state = { ...state, progress: fn(state.progress) };
+    const progress = fn(state.progress);
+    if (progress === state.progress) return;
+    state = { ...state, progress };
     emit();
     scheduleSave();
   },
@@ -264,8 +332,13 @@ export function useStore<T>(select: (s: State) => T): T {
   return useSyncExternalStore(store.subscribe, () => select(state), () => select(state));
 }
 
-export function bumpDay(p: Progress, patch: Partial<DayStat>): Progress {
-  const k = dayKey();
+export const sessionFor = (p: Progress, slot: SessionSlot) => slot === "today" ? p.session : p.wordbookSession;
+
+export const putSession = (p: Progress, slot: SessionSlot, session: ActiveSession | null): Progress =>
+  slot === "today" ? { ...p, session } : { ...p, wordbookSession: session };
+
+export function bumpDay(p: Progress, patch: Partial<DayStat>, now = Date.now()): Progress {
+  const k = dayKey(new Date(now));
   const d = p.days[k] ?? { n: 0, r: 0, c: 0, t: 0 };
   return {
     ...p,
@@ -285,17 +358,31 @@ export function toggleBookmark(id: string) {
 
 /* ---------- backup ---------- */
 
-export function exportBackup() {
+export function exportBackup(collection?: readonly LearningCollectionItem[]) {
   flush();
   const { progress, settings } = state;
-  return JSON.stringify({ app: "word-atlas", version: 2, exported: new Date().toISOString(), progress: { ...progress, session: null }, settings }, null, 1);
+  // Backups omit ephemeral sessions, generated media, and credentials.
+  return JSON.stringify({ app: "word-atlas", version: 2, exported: new Date().toISOString(), progress: { ...progress, session: null, wordbookSession: null }, settings: { ...settings, ai: stripAiSecrets(settings.ai) }, collection: sanitizeBackupCollection(collection) }, null, 1);
+}
+
+function sanitizeBackupCollection(value: unknown): LearningCollectionItem[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const items = new Map<string, LearningCollectionItem>();
+  for (const item of value.slice(0, 20000)) {
+    if (!isObj(item) || typeof item.id !== "string" || !item.id.trim() || item.id.length > 100 || !num(item.added, 0)) continue;
+    const [entry] = sanitizeCustom([item.entry]);
+    if (item.entry !== undefined && (!entry || entry.id !== item.id)) continue;
+    if (!entry && item.id.startsWith("cw-")) continue;
+    items.set(item.id, { id: item.id, added: item.added as number, notes: typeof item.notes === "string" ? item.notes.slice(0, 300) : "", entry });
+  }
+  return [...items.values()];
 }
 
 function markDirty() {
   dirty = true;
 }
 
-export function importBackup(text: string): { ok: true; cards: number } | { ok: false; error: string } {
+export function importBackup(text: string): { ok: true; cards: number; collection?: LearningCollectionItem[] } | { ok: false; error: string } {
   let data: unknown;
   try {
     data = JSON.parse(text);
@@ -308,12 +395,13 @@ export function importBackup(text: string): { ok: true; cards: number } | { ok: 
   if (data.progress.datasetId !== id) return { ok: false, error: "备份来自另一个词库，请先切换到对应词库。" };
   // Reject an unsupported inner version instead of letting sanitizeProgress empty it and overwrite real cards.
   if (data.progress.version !== 2) return { ok: false, error: "备份的数据版本不受支持，未做改动。" };
-  const progress = sanitizeProgress({ ...data.progress, session: null }, id);
+  const progress = sanitizeProgress({ ...data.progress, session: null, wordbookSession: null }, id);
   state = { ...state, progress, settings: { ...sanitizeSettings(data.settings), onboarded: true } };
   emit();
   markDirty();
   flush();
-  return { ok: true, cards: Object.keys(progress.cards).length };
+  const collection = sanitizeBackupCollection(data.collection);
+  return { ok: true, cards: Object.keys(progress.cards).length, ...(collection ? { collection } : {}) };
 }
 
 export function resetProgress() {

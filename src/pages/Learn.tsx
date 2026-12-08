@@ -1,15 +1,16 @@
 import { ArrowRight, Check, Lightbulb, RotateCcw, Share2, Volume2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { prefetch, useAtlas, useEntry } from "../atlas/context";
-import type { Entry, WordRef } from "../atlas/types";
+import { AtlasContext, prefetch, useAtlas, useEntry } from "../atlas/context";
+import type { LearningCollectionItem } from "../atlas/merge";
+import type { Atlas, Entry, WordRef } from "../atlas/types";
 import { play, stopAudio } from "../lib/audio";
 import { burst } from "../lib/burst";
 import { cue } from "../lib/sound";
 import { go } from "../lib/router";
 import { gap, normalize } from "../lib/text";
-import { answer, advance, buildSession, gradeFor, sessionStats } from "../store/session";
+import { answer, advance, buildSession, gradeFor, playableStep, reconcileSession, sessionStats, startSession } from "../store/session";
 import { Rating } from "../store/srs";
-import { store, useStore, type ActiveSession, type QuizKind, type Step } from "../store/store";
+import { putSession, sessionFor, store, useStore, type ActiveSession, type QuizKind, type SessionSlot, type Step } from "../store/store";
 import { EntryView, Highlight } from "../ui/EntryView";
 import { Illustration } from "../ui/Illustration";
 import { Galaxy } from "../galaxy/Galaxy";
@@ -18,48 +19,52 @@ import { Ring } from "../ui/Ring";
 import { Speak } from "../ui/Speak";
 import { shareSession } from "../ui/shareSession";
 
-export function Learn() {
-  const atlas = useAtlas();
-  const session = useStore((s) => s.progress.session);
-  const [ready, setReady] = useState(false);
+const destination = (slot: SessionSlot) => slot === "wordbook" ? "words" : "today";
+
+export function Learn({ slot = "today", learningAtlas, collection }: { slot?: SessionSlot; learningAtlas?: Atlas; collection?: readonly LearningCollectionItem[] }) {
+  const base = useAtlas();
+  const atlas = learningAtlas ?? base;
+  const progress = useStore((s) => s.progress);
+  const session = sessionFor(progress, slot);
+  const reconciled = useMemo(() => reconcileSession(atlas, progress, slot), [atlas, progress, slot]);
 
   useEffect(() => {
     const { progress, settings } = store.get();
-    if (!progress.session) {
-      const s = buildSession(atlas, progress, settings);
-      if (!s.steps.length) {
-        go({ page: "today" }, null, true);
-        return;
-      }
-      store.progress((p) => ({ ...p, session: s }));
-    }
-  }, [atlas]);
+    if (sessionFor(progress, slot)) return;
+    const s = slot === "today" ? buildSession(atlas, progress, settings, { collection }) : null;
+    if (s?.steps.length) startSession(slot, s);
+    else go({ page: destination(slot) }, null, true);
+  }, [atlas, collection, slot]);
 
-  const ids = useMemo(() => [...new Set(session?.steps.map((s) => s.id) ?? [])], [session?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
-    if (!ids.length) return;
-    let live = true;
-    // Load the first chunk before rendering, the rest in the background.
-    prefetch(atlas, ids.slice(0, 6)).then(() => live && setReady(true));
+    if (reconciled !== progress) store.progress((p) => reconcileSession(atlas, p, slot));
+  }, [atlas, progress, reconciled, slot]);
+
+  useEffect(() => {
+    if (!session || session.finished) return;
+    const ids = [...new Set(session.steps.slice(session.index, session.index + 8).map(({ id }) => id))];
     void prefetch(atlas, ids);
-    return () => {
-      live = false;
-    };
-  }, [atlas, ids]);
+  }, [atlas, session]);
 
-  useEffect(() => () => stopAudio(), []);
+  useEffect(() => () => stopAudio(), [slot]);
 
-  if (!session || !ready) return <div className="learn learn-loading"><span className="spinner" /></div>;
-  if (session.finished || session.index >= session.steps.length) return <Summary session={session} />;
-  return <Runner session={session} />;
+  if (!session || reconciled !== progress) return <div className="learn learn-loading"><span className="spinner" /></div>;
+  return (
+    <AtlasContext.Provider value={atlas}>
+      {session.finished || session.index >= session.steps.length ? <Summary session={session} slot={slot} base={base} /> : <Runner key={`${slot}-${session.id}-${session.index}`} session={session} slot={slot} />}
+    </AtlasContext.Provider>
+  );
 }
 
-function Runner({ session }: { session: ActiveSession }) {
-  const step = session.steps[session.index];
+function Runner({ session, slot }: { session: ActiveSession; slot: SessionSlot }) {
+  const atlas = useAtlas();
+  const accent = useStore((s) => s.settings.accent);
+  // Once shown, a question stays the same while images and audio arrive in the background.
+  const [step] = useState(() => session.pending ? session.steps[session.index] : playableStep(atlas, session.steps[session.index], accent, session.started + session.index));
   const total = session.steps.length;
   const exit = () => {
     stopAudio();
-    go({ page: "today" });
+    go({ page: destination(slot) });
   };
   return (
     <div className="learn">
@@ -77,7 +82,7 @@ function Runner({ session }: { session: ActiveSession }) {
         <AmbiencePicker />
       </header>
       <main className="learn-stage" key={`${session.id}-${session.index}`}>
-        {step.kind === "intro" ? <Intro step={step} /> : <Quiz step={step as Step & { kind: QuizKind }} session={session} />}
+        {step.kind === "intro" ? <Intro step={step} session={session} slot={slot} /> : <Quiz step={step} session={session} slot={slot} />}
       </main>
     </div>
   );
@@ -88,25 +93,28 @@ function useStepTimer() {
   return () => (performance.now() - t.current) / 1000;
 }
 
-function Intro({ step }: { step: Step }) {
+function Intro({ step, session, slot }: { step: Step; session: ActiveSession; slot: SessionSlot }) {
   const atlas = useAtlas();
   const { entry } = useEntry(step.id);
   const settings = useStore((s) => s.settings);
   const elapsed = useStepTimer();
+  const word = entry?.w;
+  const audio = entry ? atlas.audio(entry, settings.accent) : null;
+  const recordingOnly = step.id.startsWith("cw-");
   useEffect(() => {
-    if (entry && settings.autoplay) void play(atlas.audio(entry, settings.accent), entry.w, settings.accent);
-  }, [entry, atlas, settings.autoplay, settings.accent]);
+    if (word && settings.autoplay) void play(audio, word, settings.accent, 1, recordingOnly);
+  }, [word, audio, settings.autoplay, settings.accent, recordingOnly]);
   const next = useCallback(() => {
     stopAudio();
     if (store.get().settings.sfx) void cue("flip");
-    advance(elapsed());
-  }, [elapsed]);
+    advance(elapsed(), slot, { id: session.id, index: session.index });
+  }, [elapsed, slot, session.id, session.index]);
   useKeys({ Enter: next, " ": next });
   if (!entry) return <span className="spinner" />;
   return (
     <div className="intro">
       <p className="stage-label">
-        <span className="dot dot-new" /> 初次见面
+        <span className="dot dot-new" /> 初次见面{step.id.startsWith("cw-") ? " · 自建词" : ""}
       </p>
       <EntryView entry={entry} mode="intro" />
       <footer className="learn-actions">
@@ -128,12 +136,14 @@ const KIND_LABEL: Record<QuizKind, string> = {
   spell: "拼出这个词",
 };
 
-function Quiz({ step, session }: { step: Step & { kind: QuizKind }; session: ActiveSession }) {
+function Quiz({ step, session, slot }: { step: Step & { kind: QuizKind }; session: ActiveSession; slot: SessionSlot }) {
   const atlas = useAtlas();
   const ref = atlas.byId.get(step.id)!;
   const { entry } = useEntry(step.id);
   const settings = useStore((s) => s.settings);
   const pending = session.pending;
+  const recordingOnly = step.id.startsWith("cw-");
+  const audio = entry ? atlas.audio(entry, settings.accent) : null;
   const elapsed = useStepTimer();
   const [hints, setHints] = useState(0);
   const options = useMemo(() => (step.options ?? []).map((id) => atlas.byId.get(id)!).filter(Boolean), [atlas, step.options]);
@@ -148,20 +158,20 @@ function Quiz({ step, session }: { step: Step & { kind: QuizKind }; session: Act
         if (r) burst(r.left + r.width / 2, r.top + r.height / 2);
       }
       if (settings.sfx) void cue(correct ? "correct" : "wrong");
-      answer(atlas, step, correct, gradeFor(step.kind, correct, ms, hints > 0), value);
-      if (entry) void play(atlas.audio(entry, settings.accent), entry.w, settings.accent);
+      answer(atlas, step, correct, gradeFor(step.kind, correct, ms, hints > 0), value, slot, { id: session.id, index: session.index });
+      if (entry) void play(audio, entry.w, settings.accent, 1, recordingOnly);
     },
-    [pending, elapsed, settings, atlas, step, hints, entry],
+    [pending, elapsed, settings, atlas, step, hints, entry, audio, recordingOnly, slot, session.id, session.index],
   );
 
   const next = useCallback(() => {
     stopAudio();
-    advance(elapsed());
-  }, [elapsed]);
+    advance(elapsed(), slot, { id: session.id, index: session.index });
+  }, [elapsed, slot, session.id, session.index]);
 
   useEffect(() => {
-    if (step.kind === "listen" && entry && !pending) void play(atlas.audio(entry, settings.accent), entry.w, settings.accent);
-  }, [step.kind, entry, atlas, settings.accent, pending]);
+    if (step.kind === "listen" && entry && !pending) void play(audio, entry.w, settings.accent, 1, recordingOnly);
+  }, [step.kind, entry, audio, settings.accent, pending, recordingOnly]);
 
   const keys: Record<string, () => void> = {};
   if (pending) {
@@ -180,7 +190,7 @@ function Quiz({ step, session }: { step: Step & { kind: QuizKind }; session: Act
       <p className="stage-label">
         <span className={`dot ${step.retry ? "dot-retry" : "dot-review"}`} />
         {step.retry ? "再见一面 · " : ""}
-        {KIND_LABEL[step.kind]}
+        {KIND_LABEL[step.kind]}{step.id.startsWith("cw-") ? " · 自建词" : ""}
       </p>
 
       <section className="prompt">
@@ -189,7 +199,7 @@ function Quiz({ step, session }: { step: Step & { kind: QuizKind }; session: Act
             <h2 className="headword" lang="en">
               {entry.w}
             </h2>
-            <Speak url={atlas.audio(entry, settings.accent)} text={entry.w} accent={settings.accent} label={<span className="ipa">{settings.accent === "us" ? entry.us || entry.uk : entry.uk || entry.us}</span>} />
+            <Speak url={audio} text={entry.w} accent={settings.accent} recordingOnly={recordingOnly} label={<span className="ipa">{settings.accent === "us" ? entry.us || entry.uk : entry.uk || entry.us}</span>} />
           </div>
         )}
         {step.kind === "picture" && (
@@ -211,11 +221,11 @@ function Quiz({ step, session }: { step: Step & { kind: QuizKind }; session: Act
         )}
         {step.kind === "listen" && (
           <div className="prompt-listen">
-            <button className="listen-orb" onClick={() => play(atlas.audio(entry, settings.accent), entry.w, settings.accent)} aria-label="再听一遍">
+            <button className="listen-orb" disabled={recordingOnly && !audio} onClick={() => play(audio, entry.w, settings.accent, 1, recordingOnly)} aria-label="再听一遍">
               <Volume2 size={40} strokeWidth={1.6} />
               <span />
             </button>
-            <button className="link" onClick={() => play(atlas.audio(entry, settings.accent), entry.w, settings.accent, 0.7)}>
+            <button className="link" disabled={recordingOnly && !audio} onClick={() => play(audio, entry.w, settings.accent, 0.7, recordingOnly)}>
               慢速再听
             </button>
           </div>
@@ -269,7 +279,7 @@ function SpellPrompt({ entry, refw, hints }: { entry: Entry; refw: WordRef; hint
             {sentence.after}
           </p>
         )}
-        <Speak url={atlas.audio(entry, accent)} text={entry.w} accent={accent} size="sm" label="听发音" />
+        <Speak url={atlas.audio(entry, accent)} text={entry.w} accent={accent} size="sm" label="听发音" recordingOnly={entry.id.startsWith("cw-")} />
       </div>
     </div>
   );
@@ -366,30 +376,31 @@ function Feedback({ entry, refw, correct, onNext }: { entry: Entry; refw: WordRe
   );
 }
 
-function Summary({ session }: { session: ActiveSession }) {
+function Summary({ session, slot, base }: { session: ActiveSession; slot: SessionSlot; base: Atlas }) {
   const atlas = useAtlas();
   useEffect(() => {
     if (store.get().settings.sfx) void cue("complete");
   }, []);
   const stats = sessionStats(session);
-  const words = [...new Set(session.steps.map((s) => s.id))].map((id) => atlas.byId.get(id)!).filter(Boolean);
+  const words = Object.keys(session.graded).map((id) => atlas.byId.get(id)!).filter(Boolean);
+  const stars = words.filter((w) => base.byId.has(w.id)).map((w) => w.id);
   const wrong = words.filter((w) => session.graded[w.id] === Rating.Again);
   const minutes = Math.max(1, Math.round(((session.finished ?? Date.now()) - session.started) / 60000));
   const done = () => {
-    store.progress((p) => ({ ...p, session: null }));
-    go({ page: "today" });
+    store.progress((p) => putSession(p, slot, null));
+    go({ page: destination(slot) });
   };
   const again = () => {
     const { progress, settings } = store.get();
-    store.progress((p) => ({ ...p, session: buildSession(atlas, progress, settings, { ids: wrong.map((w) => w.id) }) }));
+    startSession(slot, buildSession(atlas, progress, settings, { slot, ids: wrong.map((w) => w.id), practiceOnly: true }));
   };
   return (
     <div className="learn summary">
       <div className="summary-card">
-        <div className="summary-sky">
-          <Galaxy mode="mini" highlight={words.map((w) => w.id)} ignite />
-          <p>今天点亮了 {words.length} 颗星</p>
-        </div>
+        {stars.length > 0 && <div className="summary-sky">
+          <Galaxy mode="mini" highlight={stars} ignite />
+          <p>今天点亮了 {stars.length} 颗星</p>
+        </div>}
         <p className="eyebrow">这一程结束了</p>
         <h1 className="display">{stats.accuracy >= 90 ? "漂亮的一程。" : stats.accuracy >= 60 ? "稳稳向前。" : "错过的，会再相遇。"}</h1>
         <div className="summary-stats">
@@ -424,16 +435,16 @@ function Summary({ session }: { session: ActiveSession }) {
             </li>
           ))}
         </ul>
-        <p className="summary-note">FSRS 已为每个词排好下次相遇的时间。答错的词，会更早回来。</p>
+        <p className="summary-note">{stats.total === 0 ? "这轮的词已从另一处学过，或不再可用。" : session.practiceIds?.length ? "自由练习不改变复习日期。正式作答的词已更新复习安排。" : "FSRS 已为每个词排好下次相遇的时间。答错的词，会更早回来。"}</p>
         <div className="summary-actions">
           {wrong.length > 0 && (
             <button className="btn btn-ghost" onClick={again}>
               <RotateCcw size={18} /> 再练 {wrong.length} 个错词
             </button>
           )}
-          <button className="btn btn-ghost" onClick={() => shareSession(atlas, session)}>
+          {stats.total > 0 && <button className="btn btn-ghost" onClick={() => shareSession(atlas, session)}>
             <Share2 size={18} /> 分享成绩卡
-          </button>
+          </button>}
           <button className="btn btn-primary btn-xl" onClick={done} ref={(b) => b?.focus({ preventScroll: true })}>
             完成 <ArrowRight size={20} />
           </button>

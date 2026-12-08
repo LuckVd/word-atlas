@@ -1,12 +1,14 @@
 import { ArrowRight, Flame, Keyboard, Sparkles } from "lucide-react";
 import { useEffect, useMemo } from "react";
 import { prefetch, useAtlas, useEntry } from "../atlas/context";
+import type { Atlas } from "../atlas/types";
 import { go, openWord } from "../lib/router";
+import { useWordbook } from "../wordbook";
 import { cue } from "../lib/sound";
 import { hashSeed } from "../lib/text";
-import { buildSession, masteredCount, todayPlan } from "../store/session";
+import { buildSession, startSession, todayPlan } from "../store/session";
 import { isMastered } from "../store/srs";
-import { dayKey, store, useStore } from "../store/store";
+import { dayKey, useStore } from "../store/store";
 import { Galaxy } from "../galaxy/Galaxy";
 import { Highlight, Pronounce } from "../ui/EntryView";
 import { Illustration } from "../ui/Illustration";
@@ -33,18 +35,19 @@ export function streakOf(days: Record<string, { r: number }>) {
   return n;
 }
 
-export function Today() {
+export function Today({ learningAtlas }: { learningAtlas: Atlas }) {
   const atlas = useAtlas();
+  const book = useWordbook();
   const progress = useStore((s) => s.progress);
   const settings = useStore((s) => s.settings);
-  const plan = useMemo(() => todayPlan(atlas, progress, settings), [atlas, progress, settings]);
+  const plan = todayPlan(learningAtlas, progress, settings, book.records);
   // Warm the first cards of today's journey so the session opens instantly.
   const firstIds = [...plan.due.slice(0, 4), ...plan.fresh.slice(0, 6)].join(",");
   useEffect(() => {
     const ids = firstIds.split(",").filter(Boolean);
-    const t = window.setTimeout(() => void prefetch(atlas, ids), 800);
+    const t = window.setTimeout(() => void prefetch(learningAtlas, ids), 800);
     return () => window.clearTimeout(t);
-  }, [atlas, firstIds]);
+  }, [learningAtlas, firstIds]);
   const now = new Date();
   const today = progress.days[dayKey()];
   const streak = streakOf(progress.days);
@@ -55,9 +58,9 @@ export function Today() {
 
   const start = (opts?: { reviewOnly?: boolean; extra?: number }) => {
     if (!active) {
-      const s = buildSession(atlas, progress, opts?.extra ? { ...settings, dailyNew: (today?.n ?? 0) + opts.extra } : settings, { reviewOnly: opts?.reviewOnly });
+      const s = buildSession(learningAtlas, progress, opts?.extra ? { ...settings, dailyNew: (today?.n ?? 0) + opts.extra } : settings, { reviewOnly: opts?.reviewOnly, collection: book.records });
       if (!s.steps.length) return;
-      store.progress((p) => ({ ...p, session: s }));
+      startSession("today", s);
     }
     if (settings.sfx) void cue("start");
     go({ page: "learn" });
@@ -70,9 +73,10 @@ export function Today() {
     return { k, label: "日一二三四五六"[d.getDay()], v: progress.days[k]?.r ?? 0, today: i === 6 };
   });
 
-  const learned = Object.keys(progress.cards).length;
-  const mastered = masteredCount(progress);
-  const teaser = (active ? active.newIds : plan.fresh).slice(0, 5).map((id) => atlas.byId.get(id)!).filter(Boolean);
+  const systemCards = Object.entries(progress.cards).filter(([id]) => atlas.byId.has(id)).map(([, card]) => card);
+  const learned = systemCards.length;
+  const mastered = systemCards.filter(isMastered).length;
+  const teaser = (active ? active.newIds : plan.fresh).slice(0, 5).map((id) => learningAtlas.byId.get(id)!).filter(Boolean);
 
   return (
     <div className="page today">
@@ -122,7 +126,7 @@ export function Today() {
           {teaser.length > 0 && (
             <div className="teaser" aria-label="今天将遇见的新词">
               {teaser.map((w, i) => (
-                <Illustration key={w.id} src={atlas.img(w, "thumb")} word={w.word} topic={w.topic} className={`teaser-${i}`} />
+                <Illustration key={w.id} src={learningAtlas.img(w, "thumb")} word={w.word} topic={w.topic} className={`teaser-${i}`} />
               ))}
               <span>今天会遇见它们</span>
             </div>
@@ -152,6 +156,7 @@ export function Today() {
       </section>
 
       <div className="today-grid">
+        <CollectPanel />
         <WordOfDay />
 
         <section className="panel streak-panel">
@@ -196,6 +201,32 @@ export function Today() {
         <Topics />
       </div>
     </div>
+  );
+}
+
+function CollectPanel() {
+  const atlas = useAtlas();
+  const book = useWordbook();
+  const custom = book.records;
+  const cards = useStore((s) => s.progress.cards);
+  const active = useStore((s) => !!s.progress.wordbookSession && !s.progress.wordbookSession.finished);
+  const { unseen, due } = useMemo(() => {
+    const now = Date.now();
+    return {
+      unseen: custom.filter((w) => (w.entry || atlas.byId.has(w.id)) && !cards[w.id]).length,
+      due: custom.filter((w) => (w.entry || atlas.byId.has(w.id)) && cards[w.id] && cards[w.id].due <= now).length,
+    };
+  }, [custom, cards, atlas]);
+  const count = unseen + due;
+  return (
+    <section className="panel collect-panel">
+      <p className="eyebrow">生词采集</p>
+      <h3>{count > 0 ? <>待学 <b>{unseen}</b> · 待复习 <b>{due}</b></> : "生词本"}</h3>
+      <p>{book.connected ? "生词可以单独练，该复习时也会进入每日旅程。" : "把路上遇到的词收在这里。"}</p>
+      <a href={active && book.connected ? "#/learn?slot=wordbook" : "#/words"} className="btn btn-glass">
+        {active && book.connected ? "继续生词学习" : "打开采集册"} <ArrowRight size={18} />
+      </a>
+    </section>
   );
 }
 

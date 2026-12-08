@@ -2,13 +2,19 @@
 const VERSION = "atlas-v1";
 const SHELL = `${VERSION}-shell`;
 const MEDIA = `${VERSION}-media`;
+const isWordbook = (url) => /\/api\/wordbook(?:\/|$)/.test(new URL(url).pathname);
 
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((k) => !k.startsWith(VERSION)).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.map(async (key) => {
+        if (!key.startsWith(VERSION)) return caches.delete(key);
+        const cache = await caches.open(key);
+        const requests = await cache.keys();
+        return Promise.all(requests.filter((req) => isWordbook(req.url) || req.headers.has("authorization")).map((req) => cache.delete(req)));
+      })))
       .then(() => self.clients.claim()),
   );
 });
@@ -23,7 +29,7 @@ self.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.method !== "GET" || req.headers.has("range")) return;
   const url = new URL(req.url);
-  if (url.origin !== location.origin) return;
+  if (url.origin !== location.origin || isWordbook(url.href) || req.headers.has("authorization")) return;
   const isShell = req.mode === "navigate" || url.pathname.endsWith("/index.json");
   if (isShell) {
     event.respondWith(

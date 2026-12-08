@@ -1,5 +1,9 @@
-import { Download, RotateCcw, Upload } from "lucide-react";
-import { useMemo, useRef } from "react";
+import { Download, Plus, RotateCcw, Upload, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { createPortal } from "react-dom";
+import { ARK_PLAN_MODEL_DEFAULT, defaultAi, IMAGE_MODELS, MINIMAX_UK_VOICE_DEFAULT, MINIMAX_US_VOICE_DEFAULT } from "../ai/config";
+import { addModelProfile, getModelProfiles, selectModelProfile, useWordbook, type ModelProfiles, type ModelProvider, type ModelPurpose } from "../wordbook";
+import { Sheet } from "../ui/Sheet";
 import { useAtlas } from "../atlas/context";
 import { isMastered } from "../store/srs";
 import { dayKey, exportBackup, importBackup, resetProgress, store, useStore, type Settings } from "../store/store";
@@ -8,18 +12,20 @@ import { streakOf } from "./Today";
 
 export function Me({ privateAvailable }: { privateAvailable: boolean }) {
   const atlas = useAtlas();
+  const book = useWordbook();
   const progress = useStore((s) => s.progress);
   const settings = useStore((s) => s.settings);
   const saveError = useStore((s) => s.saveError);
   const file = useRef<HTMLInputElement>(null);
 
   const stats = useMemo(() => {
-    const cards = Object.values(progress.cards);
+    const systemCards = Object.entries(progress.cards).filter(([id]) => atlas.byId.has(id)).map(([, card]) => card);
+    const customIds = new Set([...book.records.filter((record) => !!record.entry).map((record) => record.id), ...progress.custom.map((entry) => entry.id)]);
+    const cards = Object.entries(progress.cards).filter(([id]) => atlas.byId.has(id) || customIds.has(id)).map(([, card]) => card);
     const days = Object.values(progress.days);
     const r = days.reduce((n, d) => n + d.r, 0);
     const c = days.reduce((n, d) => n + d.c, 0);
     const t = days.reduce((n, d) => n + d.t, 0);
-    const now = Date.now();
     const forecast = Array.from({ length: 7 }, (_, i) => {
       const end = new Date();
       end.setHours(23, 59, 59, 999);
@@ -28,13 +34,12 @@ export function Me({ privateAvailable }: { privateAvailable: boolean }) {
       start.setHours(0, 0, 0, 0);
       return cards.filter((x) => (i === 0 ? x.due <= end.getTime() : x.due >= start.getTime() && x.due <= end.getTime())).length;
     });
-    void now;
-    return { learned: cards.length, mastered: cards.filter(isMastered).length, reviews: r, accuracy: r ? Math.round((c / r) * 100) : 0, minutes: Math.round(t / 60), forecast };
-  }, [progress]);
+    return { learned: systemCards.length, mastered: systemCards.filter(isMastered).length, accuracy: r ? Math.round((c / r) * 100) : 0, minutes: Math.round(t / 60), forecast };
+  }, [atlas, book.records, progress]);
 
   const set = (patch: Partial<Settings>) => store.settings(patch);
   const download = () => {
-    const blob = new Blob([exportBackup()], { type: "application/json" });
+    const blob = new Blob([exportBackup(book.connected ? book.records : undefined)], { type: "application/json" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = `word-atlas-backup-${dayKey()}.json`;
@@ -43,8 +48,17 @@ export function Me({ privateAvailable }: { privateAvailable: boolean }) {
   };
   const restore = async (f: File) => {
     if (f.size > 30 * 1024 * 1024) return toast("文件太大，不像是学习备份。", "warn");
-    const r = importBackup(await f.text());
-    toast(r.ok ? `已恢复 ${r.cards} 个词的记忆` : r.error, r.ok ? "ok" : "warn");
+    const text = await f.text();
+    let metadata: { collection?: unknown[] } | null;
+    try { metadata = JSON.parse(text); } catch { return toast("无法读取这份 JSON 备份。", "warn"); }
+    if (metadata?.collection?.length && !book.connected) return toast("这份备份含生词。请在生词本服务恢复后重新导入。", "warn");
+    const r = importBackup(text);
+    if (!r.ok) return toast(r.error, "warn");
+    if (r.collection?.length) {
+      try { await book.restore(r.collection); }
+      catch (err) { return toast(`学习进度已恢复，但生词尚未全部导入：${err instanceof Error ? err.message : String(err)}`, "warn"); }
+    }
+    toast(`已恢复 ${r.cards} 个词的记忆`, "ok");
   };
   const maxF = Math.max(1, ...stats.forecast);
 
@@ -179,9 +193,11 @@ export function Me({ privateAvailable }: { privateAvailable: boolean }) {
           )}
         </section>
 
+        <ModelSettings />
+
         <section className="panel">
           <h3 className="eyebrow">数据</h3>
-          <p className="muted">进度只存在这台设备的浏览器里：没有账号，没有服务器。换设备时，导出备份再导入即可。</p>
+          <p className="muted">学习进度保存在当前浏览器。生词本可用时，备份也包括生词和备注，不包括媒体或 API Key。</p>
           {saveError && <p className="warn-text">浏览器拒绝保存（可能是隐私模式或空间已满）。请尽快导出备份。</p>}
           <div className="data-actions">
             <button className="btn btn-ghost" onClick={download}>
@@ -218,6 +234,176 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
       </div>
       {children}
     </div>
+  );
+}
+
+const PURPOSES = ["text", "image", "speech"] as const;
+const PURPOSE_LABEL: Record<ModelPurpose, string> = { text: "词条和例句", image: "插画", speech: "发音和例句朗读" };
+const PROVIDERS: Record<ModelPurpose, readonly ModelProvider[]> = { text: ["glm", "ark-plan"], image: ["minimax"], speech: ["elevenlabs", "minimax"] };
+const PROVIDER_LABEL: Record<ModelProvider, string> = { glm: "GLM", "ark-plan": "火山方舟 · Agent Plan", minimax: "MiniMax", elevenlabs: "ElevenLabs" };
+const DEFAULT_AI = defaultAi();
+
+function defaultModel(purpose: ModelPurpose, provider: ModelProvider) {
+  if (purpose === "text") return provider === "ark-plan" ? ARK_PLAN_MODEL_DEFAULT : DEFAULT_AI.text.model;
+  if (purpose === "image") return DEFAULT_AI.image.model;
+  return provider === "minimax" ? DEFAULT_AI.speech.minimax.model : DEFAULT_AI.speech.elevenlabs.model;
+}
+
+function ModelSettings() {
+  const [data, setData] = useState<ModelProfiles | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  const [editing, setEditing] = useState<ModelPurpose | null>(null);
+  const [switching, setSwitching] = useState(false);
+  const close = useCallback(() => setEditing(null), []);
+  const saved = (models: ModelProfiles) => {
+    setData(models);
+    close();
+    toast("已保存模型配置。", "ok");
+  };
+
+  useEffect(() => {
+    let active = true;
+    getModelProfiles().then((models) => {
+      if (active) { setData(models); setLoadError(""); }
+    }, (err: unknown) => {
+      if (active) setLoadError(err instanceof Error ? err.message : String(err));
+    });
+    return () => { active = false; };
+  }, [attempt]);
+
+  const choose = async (purpose: ModelPurpose, id: string) => {
+    if (!id || data?.active[purpose] === id) return;
+    setSwitching(true);
+    try {
+      setData(await selectModelProfile(purpose, id));
+      toast("已切换模型。", "ok");
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "warn");
+    } finally {
+      setSwitching(false);
+    }
+  };
+
+  return (
+    <section className="panel settings ai-panel">
+      <h3 className="eyebrow">AI 模型设置</h3>
+      <p className="muted">为生词选择词条、插画和语音模型。API Key 只保存在服务端，不会回显。</p>
+      {!data && (loadError ? (
+        <div role="status">
+          <p className="warn-text">{loadError}</p>
+          <button className="btn btn-ghost" type="button" onClick={() => { setLoadError(""); setAttempt(attempt + 1); }}>重新加载模型</button>
+        </div>
+      ) : <p className="muted" role="status">正在加载模型…</p>)}
+      {PURPOSES.map((purpose) => {
+        const label = PURPOSE_LABEL[purpose];
+        const options = data?.profiles.filter((profile) => profile.purpose === purpose) ?? [];
+        const active = data?.active[purpose] ?? "";
+        const selected = options.find(({ id }) => id === active);
+        return (
+          <Field key={purpose} label={label} hint={selected ? `已配置 · ${selected.keyCount} 把 Key` : undefined}>
+            <div className="ai-model-choice">
+              <select className="ai-input" aria-label={label} value={active} onChange={(e) => void choose(purpose, e.target.value)} disabled={!options.length || switching}>
+                <option value="" disabled>{!data ? "未加载" : options.length ? "选择已保存的配置" : "尚未配置"}</option>
+                {options.map((profile) => (
+                  <option key={profile.id} value={profile.id}>{profile.name} · {PROVIDER_LABEL[profile.provider]} / {profile.model}</option>
+                ))}
+              </select>
+              <button className="btn btn-ghost" type="button" aria-label={`新增${label}模型`} onClick={() => setEditing(purpose)} disabled={!data || switching}>
+                <Plus size={16} aria-hidden="true" /> 新增
+              </button>
+            </div>
+          </Field>
+        );
+      })}
+      {editing && <AddModelProfile key={editing} purpose={editing} dismiss={close} saved={saved} />}
+    </section>
+  );
+}
+
+function AddModelProfile({ purpose, dismiss, saved }: { purpose: ModelPurpose; dismiss: () => void; saved: (data: ModelProfiles) => void }) {
+  const providers = PROVIDERS[purpose];
+  const [provider, setProvider] = useState<ModelProvider>(providers[0]);
+  const [name, setName] = useState("");
+  const [model, setModel] = useState(() => defaultModel(purpose, providers[0]));
+  const [voiceUk, setVoiceUk] = useState("");
+  const [voiceUs, setVoiceUs] = useState("");
+  const [keys, setKeys] = useState([""]);
+  const [error, setError] = useState("");
+  const [sending, setSending] = useState(false);
+  const submitting = useRef(false);
+  const title = `新增${PURPOSE_LABEL[purpose]}模型`;
+  const usesVoices = purpose === "speech" && provider === "minimax";
+  const close = useCallback(() => { if (!submitting.current) dismiss(); }, [dismiss]);
+
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const uniqueKeys = [...new Set(keys.map((key) => key.trim()).filter(Boolean))];
+    if (submitting.current || !name.trim() || !model.trim() || !uniqueKeys.length) return;
+    submitting.current = true;
+    setSending(true);
+    setError("");
+    try {
+      saved(await addModelProfile({
+        name: name.trim(), purpose, provider, model: model.trim(), keys: uniqueKeys,
+        ...(usesVoices && { voiceUk: voiceUk.trim() || undefined, voiceUs: voiceUs.trim() || undefined }),
+      }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      submitting.current = false;
+      setSending(false);
+    }
+  };
+
+  return createPortal(
+    <Sheet open onClose={close} label={title}>
+      <form className="ai-model-form" onSubmit={(e) => void submit(e)}>
+        <h2>{title}</h2>
+        <label>供应商
+          <select className="ai-input" value={provider} disabled={sending} onChange={(e) => {
+            const next = e.target.value as ModelProvider;
+            setProvider(next);
+            setModel(defaultModel(purpose, next));
+            setKeys([""]);
+          }}>
+            {providers.map((id) => <option key={id} value={id}>{PROVIDER_LABEL[id]}</option>)}
+          </select>
+        </label>
+        <label>配置名称
+          <input className="ai-input" value={name} onChange={(e) => setName(e.target.value)} placeholder={`${PROVIDER_LABEL[provider]} · 主用`} maxLength={60} required disabled={sending} />
+        </label>
+        <label>模型
+          <input className="ai-input" list={purpose === "image" ? "wordbook-image-models" : undefined} value={model} onChange={(e) => setModel(e.target.value)} spellCheck={false} maxLength={120} required disabled={sending} />
+        </label>
+        {purpose === "image" && <datalist id="wordbook-image-models">{IMAGE_MODELS.map((name) => <option key={name} value={name} />)}</datalist>}
+        {usesVoices && (
+          <div className="ai-voice-fields">
+            <label>英音音色
+              <input className="ai-input" value={voiceUk} onChange={(e) => setVoiceUk(e.target.value)} placeholder={MINIMAX_UK_VOICE_DEFAULT} spellCheck={false} maxLength={120} disabled={sending} />
+            </label>
+            <label>美音音色
+              <input className="ai-input" value={voiceUs} onChange={(e) => setVoiceUs(e.target.value)} placeholder={MINIMAX_US_VOICE_DEFAULT} spellCheck={false} maxLength={120} disabled={sending} />
+            </label>
+          </div>
+        )}
+        {keys.map((key, i) => (
+          <div key={i} className="ai-key-row">
+            <label>{i === 0 ? "API Key" : `API Key ${i + 1}`}
+              <input className="ai-input" type="password" value={key} onChange={(e) => setKeys(keys.map((k, j) => j === i ? e.target.value : k))} autoComplete="off" spellCheck={false} maxLength={512} disabled={sending} />
+            </label>
+            {i > 0 && <button className="icon-btn" type="button" aria-label={`移除第 ${i + 1} 把 Key`} onClick={() => setKeys(keys.filter((_, j) => j !== i))} disabled={sending}><X size={16} aria-hidden="true" /></button>}
+          </div>
+        ))}
+        {keys.length < 20 && <button className="link ai-add-key" type="button" onClick={() => setKeys([...keys, ""])} disabled={sending}><Plus size={14} aria-hidden="true" /> 添加另一把 Key</button>}
+        {error && <p className="warn-text" role="alert">{error}</p>}
+        <div className="data-actions">
+          <button className="btn btn-primary" type="submit" disabled={sending || !name.trim() || !model.trim() || !keys.some((key) => key.trim())}>{sending ? "正在保存…" : "保存配置"}</button>
+          <button className="btn btn-ghost" type="button" onClick={close} disabled={sending}>取消</button>
+        </div>
+      </form>
+    </Sheet>,
+    document.body,
   );
 }
 
