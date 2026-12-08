@@ -1,10 +1,11 @@
 import { toast } from "../ui/Toast";
+import type { GalaxySource } from "./layout";
 
 const SERIF = '"Fraunces Variable", "Songti SC", "Noto Serif SC", Georgia, serif';
 const SANS = '-apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
 
 /** "My word galaxy": the live render framed as a 4:5 poster. */
-export async function shareGalaxy(source: HTMLCanvasElement, lit: number, total: number) {
+export async function shareGalaxy(source: HTMLCanvasElement, lit: number, total: number, scope: GalaxySource = "all") {
   try {
     const W = 1080;
     const H = 1350;
@@ -12,7 +13,6 @@ export async function shareGalaxy(source: HTMLCanvasElement, lit: number, total:
     c.width = W;
     c.height = H;
     const g = c.getContext("2d")!;
-    await document.fonts.load(`600 72px ${SERIF}`).catch(() => null);
     g.fillStyle = "#090c18";
     g.fillRect(0, 0, W, H);
     // Cover-fit the galaxy into the upper part of the poster.
@@ -21,6 +21,7 @@ export async function shareGalaxy(source: HTMLCanvasElement, lit: number, total:
     const sw = box.w / s;
     const sh = box.h / s;
     g.drawImage(source, (source.width - sw) / 2, (source.height - sh) / 2, sw, sh, box.x, box.y, box.w, box.h);
+    await document.fonts.load(`600 72px ${SERIF}`).catch(() => null);
     const fade = g.createLinearGradient(0, 760, 0, 1080);
     fade.addColorStop(0, "rgba(9,12,24,0)");
     fade.addColorStop(1, "rgba(9,12,24,1)");
@@ -35,7 +36,8 @@ export async function shareGalaxy(source: HTMLCanvasElement, lit: number, total:
     g.fillText(`已点亮 ${lit.toLocaleString()} 颗星`, pad, 1196);
     g.font = `400 28px ${SANS}`;
     g.fillStyle = "rgba(243,236,223,.6)";
-    g.fillText(`共 ${total.toLocaleString()} 个雅思词 · 每学会一个，就点亮一颗`, pad, 1248);
+    const kind = scope === "custom" ? "自建词" : scope === "system" ? "系统词" : "词";
+    g.fillText(`共 ${total.toLocaleString()} 个${kind} · 每学会一个，就点亮一颗`, pad, 1248);
     g.fillStyle = "rgba(243,236,223,.16)";
     g.fillRect(pad, H - 66, W - pad * 2, 1);
     g.fillStyle = "#f3ecdf";

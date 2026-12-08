@@ -1,7 +1,7 @@
 import { ArrowRight, Check, Lightbulb, RotateCcw, Share2, Volume2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AtlasContext, prefetch, useAtlas, useEntry } from "../atlas/context";
-import type { LearningCollectionItem } from "../atlas/merge";
+import type { BrowseAtlas, LearningCollectionItem } from "../atlas/merge";
 import type { Atlas, Entry, WordRef } from "../atlas/types";
 import { play, stopAudio } from "../lib/audio";
 import { burst } from "../lib/burst";
@@ -21,7 +21,7 @@ import { shareSession } from "../ui/shareSession";
 
 const destination = (slot: SessionSlot) => slot === "wordbook" ? "words" : "today";
 
-export function Learn({ slot = "today", learningAtlas, collection }: { slot?: SessionSlot; learningAtlas?: Atlas; collection?: readonly LearningCollectionItem[] }) {
+export function Learn({ slot = "today", learningAtlas, browseAtlas, collection }: { slot?: SessionSlot; learningAtlas?: Atlas; browseAtlas: BrowseAtlas; collection?: readonly LearningCollectionItem[] }) {
   const base = useAtlas();
   const atlas = learningAtlas ?? base;
   const progress = useStore((s) => s.progress);
@@ -51,7 +51,7 @@ export function Learn({ slot = "today", learningAtlas, collection }: { slot?: Se
   if (!session || reconciled !== progress) return <div className="learn learn-loading"><span className="spinner" /></div>;
   return (
     <AtlasContext.Provider value={atlas}>
-      {session.finished || session.index >= session.steps.length ? <Summary session={session} slot={slot} base={base} /> : <Runner key={`${slot}-${session.id}-${session.index}`} session={session} slot={slot} />}
+      {session.finished || session.index >= session.steps.length ? <Summary session={session} slot={slot} browseAtlas={browseAtlas} /> : <Runner key={`${slot}-${session.id}-${session.index}`} session={session} slot={slot} />}
     </AtlasContext.Provider>
   );
 }
@@ -376,14 +376,15 @@ function Feedback({ entry, refw, correct, onNext }: { entry: Entry; refw: WordRe
   );
 }
 
-function Summary({ session, slot, base }: { session: ActiveSession; slot: SessionSlot; base: Atlas }) {
+function Summary({ session, slot, browseAtlas }: { session: ActiveSession; slot: SessionSlot; browseAtlas: BrowseAtlas }) {
   const atlas = useAtlas();
   useEffect(() => {
     if (store.get().settings.sfx) void cue("complete");
   }, []);
   const stats = sessionStats(session);
   const words = Object.keys(session.graded).map((id) => atlas.byId.get(id)!).filter(Boolean);
-  const stars = words.filter((w) => base.byId.has(w.id)).map((w) => w.id);
+  const stars = words.map(({ id }) => id).filter((id) => !browseAtlas.unclassifiedIds.has(id) && !session.practiceIds?.includes(id));
+  const newStars = stars.filter((id) => session.newIds.includes(id)).length;
   const wrong = words.filter((w) => session.graded[w.id] === Rating.Again);
   const minutes = Math.max(1, Math.round(((session.finished ?? Date.now()) - session.started) / 60000));
   const done = () => {
@@ -398,8 +399,8 @@ function Summary({ session, slot, base }: { session: ActiveSession; slot: Sessio
     <div className="learn summary">
       <div className="summary-card">
         {stars.length > 0 && <div className="summary-sky">
-          <Galaxy mode="mini" highlight={stars} ignite />
-          <p>今天点亮了 {stars.length} 颗星</p>
+          <AtlasContext.Provider value={browseAtlas}><Galaxy mode="mini" highlight={stars} ignite /></AtlasContext.Provider>
+          <p>{newStars ? `本轮点亮了 ${newStars} 颗新星` : `本轮复习了 ${stars.length} 颗星`}</p>
         </div>}
         <p className="eyebrow">这一程结束了</p>
         <h1 className="display">{stats.accuracy >= 90 ? "漂亮的一程。" : stats.accuracy >= 60 ? "稳稳向前。" : "错过的，会再相遇。"}</h1>

@@ -1,5 +1,6 @@
 import { CornerDownLeft, Search } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { BrowseAtlas } from "../atlas/merge";
 import type { Atlas, WordRef } from "../atlas/types";
 import { useAtlas } from "../atlas/context";
 import { openWord } from "../lib/router";
@@ -13,8 +14,8 @@ export function searchAtlas(atlas: Atlas, raw: string, limit = 40): WordRef[] {
   for (const w of atlas.words) {
     let score = 0;
     if (zh) {
-      const i = w.zh.indexOf(q);
-      if (i >= 0) score = 60 - Math.min(40, i) - w.zh.length * 0.2;
+      const i = w.zh.toLowerCase().indexOf(q);
+      if (i >= 0) score = 60 - Math.min(40, i) - Math.min(19, w.zh.length * 0.2);
     } else {
       const word = w.word.toLowerCase();
       if (word === q) score = 1000;
@@ -28,11 +29,13 @@ export function searchAtlas(atlas: Atlas, raw: string, limit = 40): WordRef[] {
 }
 
 export function Palette({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const atlas = useAtlas();
+  const atlas = useAtlas() as BrowseAtlas;
   const [q, setQ] = useState("");
-  const [sel, setSel] = useState(0);
+  const [selection, setSel] = useState(0);
   const input = useRef<HTMLInputElement>(null);
   const results = useMemo(() => searchAtlas(atlas, q, 30), [atlas, q]);
+  const last = Math.max(0, results.length - 1);
+  const sel = Math.min(selection, last);
   useEffect(() => {
     if (open) {
       setQ("");
@@ -40,7 +43,7 @@ export function Palette({ open, onClose }: { open: boolean; onClose: () => void 
       requestAnimationFrame(() => input.current?.focus());
     }
   }, [open]);
-  useEffect(() => setSel(0), [q]);
+  useEffect(() => setSel((i) => Math.min(i, last)), [last]);
   if (!open) return null;
   const pick = (w: WordRef) => {
     onClose();
@@ -55,16 +58,19 @@ export function Palette({ open, onClose }: { open: boolean; onClose: () => void 
             ref={input}
             value={q}
             placeholder="搜索英文或中文，例如 serendipity / 环境"
-            onChange={(e) => setQ(e.target.value)}
+            onChange={(e) => {
+              setQ(e.target.value);
+              setSel(0);
+            }}
             onKeyDown={(e) => {
               if (e.key === "Escape") onClose();
               if (e.key === "ArrowDown") {
                 e.preventDefault();
-                setSel((s) => Math.min(results.length - 1, s + 1));
+                setSel((i) => Math.min(last, i + 1));
               }
               if (e.key === "ArrowUp") {
                 e.preventDefault();
-                setSel((s) => Math.max(0, s - 1));
+                setSel((i) => Math.max(0, Math.min(last, i) - 1));
               }
               if (e.key === "Enter" && results[sel]) pick(results[sel]);
             }}
@@ -87,8 +93,10 @@ export function Palette({ open, onClose }: { open: boolean; onClose: () => void 
               onClick={() => pick(w)}
             >
               <Illustration src={atlas.img(w, "thumb")} word={w.word} topic={w.topic} className="palette-thumb" />
-              <span className="palette-word" lang="en">
-                {w.word}
+              <span style={{ overflowWrap: "anywhere" }}>
+                <span className="palette-word" lang="en">{w.word}</span>
+                <br />
+                <small className="muted">{atlas.customIds.has(w.id) ? "自建词" : "系统词"}</small>
               </span>
               <span className="palette-zh">{w.zh}</span>
               {i === sel && <CornerDownLeft size={15} className="palette-enter" />}
@@ -97,7 +105,7 @@ export function Palette({ open, onClose }: { open: boolean; onClose: () => void 
           {q && !results.length && <li className="palette-empty">没有找到「{q}」</li>}
           {!q && (
             <li className="palette-hint">
-              {atlas.count.toLocaleString()} 个词条 · 支持英文前缀与中文释义搜索 · <kbd>↑</kbd>
+              {atlas.words.length.toLocaleString()} 个词条 · 支持英文前缀与中文释义搜索 · <kbd>↑</kbd>
               <kbd>↓</kbd> 选择 <kbd>↵</kbd> 打开
             </li>
           )}

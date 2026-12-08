@@ -1,6 +1,7 @@
 import { ArrowRight, Flame, Keyboard, Sparkles } from "lucide-react";
 import { useEffect, useMemo } from "react";
-import { prefetch, useAtlas, useEntry } from "../atlas/context";
+import { AtlasContext, prefetch, useAtlas, useEntry } from "../atlas/context";
+import type { BrowseAtlas } from "../atlas/merge";
 import type { Atlas } from "../atlas/types";
 import { go, openWord } from "../lib/router";
 import { useWordbook } from "../wordbook";
@@ -35,7 +36,7 @@ export function streakOf(days: Record<string, { r: number }>) {
   return n;
 }
 
-export function Today({ learningAtlas }: { learningAtlas: Atlas }) {
+export function Today({ learningAtlas, browseAtlas }: { learningAtlas: Atlas; browseAtlas: BrowseAtlas }) {
   const atlas = useAtlas();
   const book = useWordbook();
   const progress = useStore((s) => s.progress);
@@ -73,9 +74,11 @@ export function Today({ learningAtlas }: { learningAtlas: Atlas }) {
     return { k, label: "日一二三四五六"[d.getDay()], v: progress.days[k]?.r ?? 0, today: i === 6 };
   });
 
-  const systemCards = Object.entries(progress.cards).filter(([id]) => atlas.byId.has(id)).map(([, card]) => card);
-  const learned = systemCards.length;
-  const mastered = systemCards.filter(isMastered).length;
+  const cards = Object.entries(progress.cards).filter(([id]) => browseAtlas.byId.has(id));
+  const systemLit = cards.filter(([id]) => atlas.byId.has(id)).length;
+  const customLit = cards.filter(([id]) => browseAtlas.customIds.has(id) && !browseAtlas.unclassifiedIds.has(id)).length;
+  const learned = systemLit + customLit;
+  const mastered = cards.filter(([, card]) => isMastered(card)).length;
   const teaser = (active ? active.newIds : plan.fresh).slice(0, 5).map((id) => learningAtlas.byId.get(id)!).filter(Boolean);
 
   return (
@@ -114,7 +117,9 @@ export function Today({ learningAtlas }: { learningAtlas: Atlas }) {
                   </>
                 )}
               </h2>
-              <p className="journey-lede">约 {plan.minutes} 分钟。先温故，再知新。</p>
+              <p className="journey-lede">
+                约 {plan.minutes} 分钟。{plan.fresh.length > 0 && <>系统新词 {plan.systemFresh.length} · 生词本新词 {plan.extraFresh.length}</>}
+              </p>
             </>
           ) : (
             <>
@@ -191,13 +196,15 @@ export function Today({ learningAtlas }: { learningAtlas: Atlas }) {
             </div>
             <div>
               <dt>全部词汇</dt>
-              <dd>{atlas.count.toLocaleString()}</dd>
+              <dd>{browseAtlas.count.toLocaleString()}</dd>
             </div>
           </dl>
         </section>
 
         <LevelPath />
-        <GalaxyPanel learned={learned} total={atlas.count} />
+        <AtlasContext.Provider value={browseAtlas}>
+          <GalaxyPanel learned={learned} customLit={customLit} total={browseAtlas.geometry.systemWords.length + browseAtlas.geometry.customWords.length} />
+        </AtlasContext.Provider>
         <Topics />
       </div>
     </div>
@@ -230,8 +237,7 @@ function CollectPanel() {
   );
 }
 
-function GalaxyPanel({ learned, total }: { learned: number; total: number }) {
-  const today = useStore((s) => s.progress.days[dayKey()]);
+function GalaxyPanel({ learned, customLit, total }: { learned: number; customLit: number; total: number }) {
   const ids = useStore((s) => s.progress.cards);
   const todayIds = useMemo(() => {
     const start = new Date();
@@ -240,14 +246,13 @@ function GalaxyPanel({ learned, total }: { learned: number; total: number }) {
       .filter(([, c]) => c.seen >= start.getTime())
       .map(([id]) => id);
   }, [ids]);
-  void today;
   return (
     <section className="galaxy-panel" onClick={() => go({ page: "atlas", view: "galaxy" })} role="link" tabIndex={0} onKeyDown={(e) => e.key === "Enter" && go({ page: "atlas", view: "galaxy" })}>
       <Galaxy mode="mini" highlight={todayIds} />
       <div className="galaxy-panel-copy">
         <p className="eyebrow eyebrow-light">你的词汇星图</p>
         <h3>
-          已点亮 <b>{learned.toLocaleString()}</b> 颗星
+          已点亮 <b>{learned.toLocaleString()}</b> 颗星{customLit > 0 && <small>（自建词 {customLit.toLocaleString()}）</small>}
         </h3>
         <p>{learned ? `还有 ${(total - learned).toLocaleString()} 颗在等你。金色是今天新点亮的。` : `${total.toLocaleString()} 个词是 ${total.toLocaleString()} 颗星。学会一个，就点亮一颗。`}</p>
         <span className="btn btn-glass">

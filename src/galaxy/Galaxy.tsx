@@ -1,27 +1,25 @@
-import { Crosshair, Minus, Plus, RotateCcw, Share2 } from "lucide-react";
+import { CircleDot, Crosshair, Minus, Plus, RotateCcw, Share2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useAtlas } from "../atlas/context";
-import type { WordRef } from "../atlas/types";
 import { openWord } from "../lib/router";
 import { cue, playFile } from "../lib/sound";
 import { isMastered } from "../store/srs";
 import { store, useStore } from "../store/store";
 import { Illustration } from "../ui/Illustration";
 import { detectQuality, GalaxyEngine } from "./engine";
-import { layoutGalaxy, TOPIC_COLORS, type GalaxyLayout } from "./layout";
+import { galaxyGeometry, layoutGalaxy, TOPIC_COLORS, type GalaxyLayout, type GalaxySource } from "./layout";
 import { shareGalaxy } from "./share";
 
 const layouts = new WeakMap<object, GalaxyLayout>();
 export function useGalaxyLayout() {
   const atlas = useAtlas();
-  return useMemo(() => {
-    let l = layouts.get(atlas);
-    if (!l) {
-      l = layoutGalaxy(atlas);
-      layouts.set(atlas, l);
-    }
-    return l;
-  }, [atlas]);
+  const key = galaxyGeometry(atlas) ?? atlas;
+  let layout = layouts.get(key);
+  if (!layout) {
+    layout = layoutGalaxy(atlas);
+    layouts.set(key, layout);
+  }
+  return layout;
 }
 
 const reduced = () => typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -45,6 +43,7 @@ export function Galaxy({
   ignite,
   className = "",
   focus,
+  source = "all",
 }: {
   mode?: "full" | "mini";
   /** Words to show as today's gold stars. */
@@ -52,18 +51,26 @@ export function Galaxy({
   /** Light the highlighted stars one by one (session summary). */
   ignite?: boolean;
   className?: string;
-  /** Fly to this word once ready. */
+  /** Fly to this word if it is visible in the current source. */
   focus?: string | null;
+  source?: GalaxySource;
 }) {
   const atlas = useAtlas();
   const layout = useGalaxyLayout();
+  const first = source === "custom" ? layout.systemCount : 0;
+  const end = source === "system" ? layout.systemCount : layout.n;
+  const total = end - first;
+  const showsCustom = end > layout.systemCount;
   const cards = useStore((s) => s.progress.cards);
   const canvas = useRef<HTMLCanvasElement>(null);
   const engine = useRef<GalaxyEngine | null>(null);
   const labels = useRef<HTMLDivElement>(null);
-  const [hover, setHover] = useState<{ ref: WordRef; x: number; y: number } | null>(null);
+  const dwell = useRef(0);
+  const [hover, setHover] = useState<{ id: string; x: number; y: number } | null>(null);
   const [fallback, setFallback] = useState(false);
-  const highlightSet = useMemo(() => new Set(highlight ?? []), [highlight]);
+  // A newly allocated highlight array with the same IDs must not restart ignition or reframe the camera.
+  const highlightKey = JSON.stringify(highlight ?? []);
+  const highlightSet = useMemo(() => new Set<string>(JSON.parse(highlightKey)), [highlightKey]);
 
   useEffect(() => {
     const cv = canvas.current;
@@ -112,6 +119,12 @@ export function Galaxy({
     };
   }, [layout, mode]);
 
+  useEffect(() => {
+    engine.current?.setVisibleRange(first, end);
+    window.clearTimeout(dwell.current);
+    setHover(null);
+  }, [layout, mode, first, end]);
+
   // Brightness follows memory state; in ignite mode today's stars start dark.
   useEffect(() => {
     const eng = engine.current;
@@ -122,7 +135,7 @@ export function Galaxy({
       if (i !== undefined) states[i] = 0;
     });
     eng.setStates(states);
-  }, [layout, cards, highlightSet, ignite]);
+  }, [layout, mode, cards, highlightSet, ignite]);
 
   // Session summary: stars light up one after another, then a soft voice line.
   useEffect(() => {
@@ -143,16 +156,15 @@ export function Galaxy({
       timers.forEach(clearTimeout);
       clearTimeout(voice);
     };
-  }, [ignite, highlightSet, layout]);
+  }, [ignite, highlightSet, layout, mode]);
 
+  const focusIndex = focus ? layout.index.get(focus) : undefined;
+  const visibleFocus = focusIndex !== undefined && focusIndex >= first && focusIndex < end ? focusIndex : undefined;
   useEffect(() => {
-    if (!focus) return;
-    const i = layout.index.get(focus);
-    if (i !== undefined) {
-      engine.current?.flyTo(i);
-      if (store.get().settings.sfx) void cue("fly");
-    }
-  }, [focus, layout]);
+    if (visibleFocus === undefined) return;
+    engine.current?.flyTo(visibleFocus);
+    if (store.get().settings.sfx) void cue("fly");
+  }, [visibleFocus, layout, mode]);
 
   // First visit to the full galaxy: one quiet sentence explaining what it is.
   useEffect(() => {
@@ -171,7 +183,6 @@ export function Galaxy({
   const drag = useRef<{ x: number; y: number; moved: number; pinch?: number } | null>(null);
   const pointers = useRef(new Map<number, { x: number; y: number }>());
   const lastTwinkle = useRef(0);
-  const dwell = useRef(0);
   useEffect(() => () => window.clearTimeout(dwell.current), []);
 
   const local = (e: { clientX: number; clientY: number }) => {
@@ -213,10 +224,10 @@ export function Galaxy({
       dwell.current = window.setTimeout(() => setHover(null), 260);
       return;
     }
-    const ref = atlas.words[i];
-    if (hover?.ref.id === ref.id) return;
+    const id = layout.ids[i];
+    if (hover?.id === id) return;
     dwell.current = window.setTimeout(() => {
-      setHover({ ref, x: p.x, y: p.y });
+      setHover({ id, x: p.x, y: p.y });
       const now = performance.now();
       if (store.get().settings.sfx && now - lastTwinkle.current > 400) {
         lastTwinkle.current = now;
@@ -241,17 +252,17 @@ export function Galaxy({
     const p = local(e);
     const i = eng.pick(p.x, p.y, e.pointerType === "mouse" ? 16 : 26);
     if (i < 0) return;
-    const ref = atlas.words[i];
-    if (e.pointerType !== "mouse" && hover?.ref.id !== ref.id) {
+    const id = layout.ids[i];
+    if (e.pointerType !== "mouse" && hover?.id !== id) {
       // First tap previews, second tap opens.
       eng.hover = i;
-      setHover({ ref, x: p.x, y: p.y });
+      setHover({ id, x: p.x, y: p.y });
       if (store.get().settings.sfx) void cue("twinkle");
       return;
     }
     eng.flyTo(i);
     if (store.get().settings.sfx) void cue("fly");
-    window.setTimeout(() => openWord(ref.id), 350);
+    window.setTimeout(() => openWord(id), 350);
   };
 
   const onWheel = (e: React.WheelEvent) => {
@@ -269,7 +280,11 @@ export function Galaxy({
     return () => cv.removeEventListener("wheel", stop);
   }, [mode]);
 
-  const lit = useMemo(() => layout.ids.reduce((n, id) => n + (cards[id] ? 1 : 0), 0), [layout, cards]);
+  const litIds = useMemo(() => layout.ids.slice(first, end).filter((id) => cards[id]), [layout, first, end, cards]);
+  const lit = litIds.length;
+  const hoverIndex = hover ? layout.index.get(hover.id) : undefined;
+  const hoverRef = hover && hoverIndex !== undefined && hoverIndex >= first && hoverIndex < end ? atlas.byId.get(hover.id) : undefined;
+  const hoverIsCustom = hoverIndex !== undefined && hoverIndex >= layout.systemCount;
 
   if (mode === "mini")
     return (
@@ -289,11 +304,12 @@ export function Galaxy({
         onPointerCancel={onUp}
         onPointerLeave={() => {
           if (engine.current) engine.current.hover = -1;
+          window.clearTimeout(dwell.current);
           setHover(null);
         }}
         onWheel={onWheel}
         role="img"
-        aria-label={`词汇星图：${layout.n} 颗星，已点亮 ${lit} 颗。可拖动旋转、滚动缩放，点击星星打开词条。`}
+        aria-label={`词汇星图：${total} 颗星，已点亮 ${lit} 颗。${showsCustom ? "带环的是自建词。" : ""}可拖动旋转、滚动缩放，点击星星打开词条。`}
         tabIndex={0}
         onKeyDown={(e) => {
           const eng = engine.current;
@@ -313,22 +329,22 @@ export function Galaxy({
           </span>
         ))}
       </div>
-      {hover && (
+      {hover && hoverRef && (
         <button
           className="galaxy-tip"
           style={{ transform: `translate(${Math.min(hover.x + 18, (canvas.current?.clientWidth ?? 0) - 260)}px, ${Math.max(8, hover.y - 46)}px)` }}
-          onClick={() => openWord(hover.ref.id)}
+          onClick={() => openWord(hoverRef.id)}
         >
-          <Illustration src={atlas.img(hover.ref, "thumb")} word={hover.ref.word} topic={hover.ref.topic} />
+          <Illustration src={atlas.img(hoverRef, "thumb")} word={hoverRef.word} topic={hoverRef.topic} />
           <span>
-            <b lang="en">{hover.ref.word}</b>
-            <small>{hover.ref.zh}</small>
+            <b lang="en">{hoverRef.word}</b>
+            <small>{hoverIsCustom ? `自建词 · ${hoverRef.zh}` : hoverRef.zh}</small>
           </span>
         </button>
       )}
       <div className="galaxy-hud">
         <p>
-          <b>{lit.toLocaleString()}</b> / {layout.n.toLocaleString()} 颗星已点亮
+          <b>{lit.toLocaleString()}</b> / {total.toLocaleString()} 颗星已点亮
         </p>
         <ul className="galaxy-legend" aria-hidden="true">
           <li>
@@ -343,7 +359,14 @@ export function Galaxy({
             <i className="lg-mastered" />
             已掌握
           </li>
+          {showsCustom && (
+            <li>
+              <CircleDot size={12} />
+              自建词
+            </li>
+          )}
         </ul>
+        {source === "custom" && total === 0 && <p>暂无已归类的自建词</p>}
       </div>
       <div className="galaxy-controls">
         <button className="icon-btn" onClick={() => engine.current && (engine.current.cam.dist = clampDist(engine.current.cam.dist * 0.8))} aria-label="放大">
@@ -366,19 +389,19 @@ export function Galaxy({
         <button
           className="icon-btn"
           onClick={() => {
-            const ids = Object.keys(cards);
-            const pick = ids[Math.floor(Math.random() * ids.length)] ?? atlas.words[0].id;
+            const pick = litIds[Math.floor(Math.random() * lit)] ?? layout.ids[first];
             const i = layout.index.get(pick);
             if (i !== undefined) {
               engine.current?.flyTo(i);
               if (store.get().settings.sfx) void cue("fly");
             }
           }}
-          aria-label="飞到一颗已点亮的星"
+          aria-label={lit ? "飞到一颗已点亮的星" : "飞到一颗星"}
+          disabled={total === 0}
         >
           <Crosshair size={17} />
         </button>
-        <button className="icon-btn" onClick={() => canvas.current && shareGalaxy(canvas.current, lit, layout.n)} aria-label="分享我的星图">
+        <button className="icon-btn" onClick={() => canvas.current && shareGalaxy(canvas.current, lit, total, source)} aria-label="分享我的星图">
           <Share2 size={17} />
         </button>
       </div>

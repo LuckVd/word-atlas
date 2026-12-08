@@ -1,7 +1,7 @@
 import { BookOpen, ChevronLeft, ChevronRight, Compass, Feather, Github, Keyboard, Moon, Search, Sun, User } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { AtlasContext, useAtlas, useEntry } from "./atlas/context";
-import { mergeLearningAtlas } from "./atlas/merge";
+import { browseCatalog, mergeLearningAtlas } from "./atlas/merge";
 import { useWordbook, WordbookProvider } from "./wordbook";
 import { loadOpenAtlas, loadPrivateAtlas } from "./atlas/data";
 import type { Atlas } from "./atlas/types";
@@ -100,6 +100,7 @@ function Shell({ privateAvailable }: { privateAvailable: boolean }) {
   const atlas = useAtlas();
   const book = useWordbook();
   const learningAtlas = useMemo(() => mergeLearningAtlas(atlas, book.records, book.mediaUrl), [atlas, book.records, book.mediaUrl]);
+  const browseAtlas = useMemo(() => browseCatalog(learningAtlas), [learningAtlas]);
   const learningSlot = route.page === "learn" ? route.slot ?? "today" : "today";
   const needsCollection = useStore((s) => !!(learningSlot === "wordbook" ? s.progress.wordbookSession : s.progress.session)?.steps.some((step) => step.id.startsWith("cw-")));
   const waitingForCollection = !book.connected && (learningSlot === "wordbook" || needsCollection);
@@ -163,8 +164,8 @@ function Shell({ privateAvailable }: { privateAvailable: boolean }) {
       )}
 
       <main className="main" id="main">
-        {route.page === "today" && <Today learningAtlas={learningAtlas} />}
-        {route.page === "atlas" && <AtlasPage route={route} />}
+        {route.page === "today" && <Today learningAtlas={learningAtlas} browseAtlas={browseAtlas} />}
+        {route.page === "atlas" && <AtlasContext.Provider value={browseAtlas}><AtlasPage route={route} /></AtlasContext.Provider>}
         {route.page === "words" && <Words />}
         {route.page === "learn" && (waitingForCollection ? (
           <section className="page">
@@ -173,9 +174,9 @@ function Shell({ privateAvailable }: { privateAvailable: boolean }) {
             {book.error && <button className="btn btn-ghost" type="button" onClick={book.refresh}>重试</button>}
             <a className="btn btn-ghost" href={learningSlot === "wordbook" ? "#/words" : "#/"}>返回</a>
           </section>
-        ) : <Learn key={learningSlot} slot={learningSlot} learningAtlas={learningAtlas} collection={book.records} />)}
-        {route.page === "practice" && <Practice />}
-        {route.page === "me" && <Me privateAvailable={privateAvailable} />}
+        ) : <Learn key={learningSlot} slot={learningSlot} learningAtlas={learningAtlas} browseAtlas={browseAtlas} collection={book.records} />)}
+        {route.page === "practice" && <AtlasContext.Provider value={browseAtlas}><Practice /></AtlasContext.Provider>}
+        {route.page === "me" && <Me privateAvailable={privateAvailable} browseAtlas={browseAtlas} />}
         {route.page === "about" && <About />}
       </main>
 
@@ -203,8 +204,10 @@ function Shell({ privateAvailable }: { privateAvailable: boolean }) {
         </nav>
       )}
 
-      <WordSheet id={word} />
-      <Palette open={palette} onClose={() => setPalette(false)} />
+      <AtlasContext.Provider value={browseAtlas}>
+        <WordSheet id={word} waitingForWordbook={!book.connected && !book.error} />
+        <Palette open={palette} onClose={() => setPalette(false)} />
+      </AtlasContext.Provider>
       {!onboarded && route.page !== "about" && !splash && <Onboarding />}
       {splash && <Splash onDone={() => setSplash(false)} />}
       <Toasts />
@@ -213,7 +216,7 @@ function Shell({ privateAvailable }: { privateAvailable: boolean }) {
   );
 }
 
-function WordSheet({ id }: { id: string | null }) {
+function WordSheet({ id, waitingForWordbook }: { id: string | null; waitingForWordbook: boolean }) {
   const atlas = useAtlas();
   const opened = id !== null;
   useEffect(() => {
@@ -221,6 +224,7 @@ function WordSheet({ id }: { id: string | null }) {
   }, [opened]);
   const { entry, error } = useEntry(id);
   const ref = id ? atlas.byId.get(id) : undefined;
+  const loadingCustom = id?.startsWith("cw-") && !ref && waitingForWordbook;
   const neighbor = useCallback(
     (d: number) => {
       if (!ref) return;
@@ -243,7 +247,9 @@ function WordSheet({ id }: { id: string | null }) {
     <Sheet open={!!id} onClose={closeWord} label={ref ? `${ref.word} 词条` : "词条"} wide>
       {entry ? (
         <EntryView key={entry.id} entry={entry} />
-      ) : error ? (
+      ) : !loadingCustom && id?.startsWith("cw-") && !ref ? (
+        <p className="sheet-error">找不到这个自建词。请确认生词本已连接，且词条未被移除。</p>
+      ) : !loadingCustom && error ? (
         <p className="sheet-error">{error}</p>
       ) : (
         <span className="spinner" />

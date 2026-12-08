@@ -1,5 +1,5 @@
 import { classifyOpenai, httpPost, withKeys } from "./keys";
-import { TEXT_SYSTEM, wordPrompt } from "./prompt";
+import { classifyCefr, classifyTopic, TEXT_SYSTEM, wordPrompt } from "./prompt";
 import { AiError } from "./errors";
 import type { TextAi } from "./config";
 import { streamLines } from "../lib/streamLines";
@@ -24,8 +24,6 @@ export interface GeneratedEntry {
   scene: string;
   flag: string;
 }
-
-const CEFR = ["A1", "A2", "B1", "B2", "C1", "C2"];
 
 const strArr = (v: unknown, max: number): string[] =>
   Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && !!x.trim()).map((x) => x.trim().slice(0, 120)).slice(0, max) : [];
@@ -58,8 +56,8 @@ export function validateEntry(raw: unknown, word: string): GeneratedEntry {
     : [];
   if (!senses.length) throw new AiError("生成的词条缺少中文释义。", "other");
   if (!ex.length) throw new AiError("生成的词条缺少例句。", "other");
-  const cefr = typeof r.cefr === "string" && CEFR.includes(r.cefr) ? r.cefr : "B1";
-  const topic = typeof r.topic === "string" && r.topic ? r.topic : "thinking";
+  const cefr = classifyCefr(r.cefr);
+  const topic = classifyTopic(r.topic);
   return {
     w: (typeof r.w === "string" && r.w.trim()) || word,
     uk: typeof r.uk === "string" ? r.uk.trim().slice(0, 40) : "",

@@ -33,7 +33,7 @@ export function Illustration({
           onError={() => setState("error")}
         />
       ) : (
-        <div className="plate" style={{ "--hue": HUES[topic % HUES.length], "--len": Math.max(4, word.length) } as React.CSSProperties} aria-hidden="true">
+        <div className="plate" style={{ "--hue": HUES[Math.max(0, topic) % HUES.length], "--len": Math.max(4, word.length) } as React.CSSProperties} aria-hidden="true">
           <span className="plate-initial">{word.slice(0, 1)}</span>
           <span className="plate-word">{word}</span>
           <i className="plate-rule" />
